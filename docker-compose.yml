@@ -1,0 +1,188 @@
+# ---------------------------------------------------------------------------
+# Raahi — local development stack
+#
+#   docker compose up --build        # postgres + dynamodb + elasticmq + trip-service
+#   docker compose --profile test run --rm trip-tests   # unit + integration tests
+#
+# Everything runs locally and costs nothing: no AWS account, no cloud services.
+# All credentials are development-only values, overridable through .env.
+# ---------------------------------------------------------------------------
+name: raahi
+
+services:
+
+  # -------------------------------------------------------------------------
+  # PostgreSQL 16 — system of record for the Trip Service.
+  # -------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: raahi-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-raahi}
+      POSTGRES_USER: ${POSTGRES_USER:-raahi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-raahi_local_password}
+      # Keep the data directory one level below the mount point so the volume
+      # holds only the cluster (no lost+found and no .env leakage).
+      PGDATA: /var/lib/postgresql/data/pgdata
+      TZ: UTC
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # First-boot only: creates the raahi_test database used by TripApiIT.
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # $$ escapes compose interpolation: the container's own env is used, so
+      # the check stays correct when credentials are overridden in .env.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    restart: unless-stopped
+    networks:
+      - raahi
+
+  # -------------------------------------------------------------------------
+  # DynamoDB Local — driver location / geospatial data for Dispatch (M2).
+  # Runs in shared-database mode with an on-disk file so data survives a
+  # container restart (like a real DynamoDB table).
+  # -------------------------------------------------------------------------
+  dynamodb:
+    image: amazon/dynamodb-local:latest
+    container_name: raahi-dynamodb
+    # Same arguments as the image default, plus a persistent storage path.
+    command:
+      - "-Djava.library.path=./DynamoDBLocal_lib"
+      - "-jar"
+      - "DynamoDBLocal.jar"
+      - "-sharedDb"
+      - "-dbPath"
+      - "/home/dynamodblocal/data"
+    # The named volume is created root-owned, and the image's default user
+    # cannot write into it. Local-only trade-off, documented in README.
+    user: root
+    ports:
+      - "${DYNAMODB_PORT:-8000}:8000"
+    volumes:
+      - dynamodb-data:/home/dynamodblocal/data
+    healthcheck:
+      # Any HTTP answer means the server is listening (DynamoDB Local replies
+      # 400 to a bare GET because a request must be signed/JSON).
+      test: ["CMD-SHELL", "curl -s -o /dev/null http://127.0.0.1:8000 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - raahi
+
+  # -------------------------------------------------------------------------
+  # ElasticMQ — SQS-compatible queue agent for inter-service events.
+  # Queues and DLQs are declared in docker/elasticmq/elasticmq.conf.
+  # -------------------------------------------------------------------------
+  elasticmq:
+    image: softwaremill/elasticmq-native:latest
+    container_name: raahi-elasticmq
+    ports:
+      - "${SQS_PORT:-9324}:9324"
+      - "${SQS_UI_PORT:-9325}:9325"
+    volumes:
+      - ./docker/elasticmq/elasticmq.conf:/opt/elasticmq.conf:ro
+    healthcheck:
+      # The image ships no curl; busybox `nc -z` proves the SQS listener is bound.
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 9324"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - raahi
+
+  # -------------------------------------------------------------------------
+  # Trip Service — the application under test.
+  # Built from trip-service/Dockerfile (Java 8 + Maven), so the host needs
+  # neither Java nor Maven installed.
+  # -------------------------------------------------------------------------
+  trip-service:
+    build:
+      context: ./trip-service
+      dockerfile: Dockerfile
+    image: raahi/trip-service:1.0.0
+    container_name: raahi-trip-service
+    ports:
+      - "${TRIP_SERVICE_PORT:-8080}:8080"
+    environment:
+      # Database: injected, never compiled in.
+      SPRING_DATASOURCE_URL: "jdbc:postgresql://postgres:5432/${POSTGRES_DB:-raahi}"
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-raahi}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-raahi_local_password}
+      DB_POOL_MAX_SIZE: ${DB_POOL_MAX_SIZE:-10}
+      # Fare model (configurable, no rebuild required).
+      FARE_BASE_FARE: ${FARE_BASE_FARE:-2.00}
+      FARE_PER_KILOMETER: ${FARE_PER_KILOMETER:-0.75}
+      FARE_PER_MINUTE: ${FARE_PER_MINUTE:-0.15}
+      FARE_MINIMUM_FARE: ${FARE_MINIMUM_FARE:-3.50}
+      FARE_CURRENCY: ${FARE_CURRENCY:-AED}
+      ETA_AVERAGE_SPEED_KMH: ${ETA_AVERAGE_SPEED_KMH:-25}
+      # Endpoints for the services arriving in Milestone 2/3. Harmless and
+      # unused today; they mean M2 needs no infrastructure change.
+      RAAHI_SQS_ENDPOINT: http://elasticmq:9324
+      RAAHI_DYNAMODB_ENDPOINT: http://dynamodb:8000
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
+    depends_on:
+      postgres:
+        condition: service_healthy
+      dynamodb:
+        condition: service_healthy
+      elasticmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+    restart: unless-stopped
+    networks:
+      - raahi
+
+  # -------------------------------------------------------------------------
+  # Test runner — `docker compose --profile test run --rm trip-tests`
+  #
+  # Runs `mvn verify`: the JUnit 5/Mockito unit tests plus TripApiIT against the
+  # real PostgreSQL container. Kept out of the default profile so
+  # `docker compose up` starts only the runtime stack. Maven's local repository
+  # is a named volume, so repeat runs are fast.
+  # -------------------------------------------------------------------------
+  trip-tests:
+    image: maven:3.9.9-eclipse-temurin-8
+    profiles: ["test"]
+    working_dir: /workspace
+    volumes:
+      - ./trip-service:/workspace
+      - maven-repository:/root/.m2
+    environment:
+      SPRING_DATASOURCE_URL: "jdbc:postgresql://postgres:5432/${POSTGRES_TEST_DB:-raahi_test}"
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-raahi}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-raahi_local_password}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # --rm is passed on the command line; the container is ephemeral by design.
+    command: ["mvn", "-B", "verify"]
+    networks:
+      - raahi
+
+volumes:
+  postgres-data:
+  dynamodb-data:
+  maven-repository:
+
+networks:
+  raahi:
+    driver: bridge

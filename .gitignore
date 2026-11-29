@@ -1,0 +1,53 @@
+# ---------------------------------------------------------------------------
+# Raahi — repository ignore rules
+# ---------------------------------------------------------------------------
+
+# --- Secrets / local environment -------------------------------------------
+.env
+.env.local
+*.pem
+*.key
+
+# --- Java / Maven -----------------------------------------------------------
+target/
+build/
+out/
+*.class
+*.jar
+!.mvn/wrapper/maven-wrapper.jar
+*.war
+*.ear
+hs_err_pid*
+replay_pid*
+.mvn/timing.properties
+.mvn/wrapper/maven-wrapper.jar.sha256
+
+# --- IDE / editor -----------------------------------------------------------
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.settings/
+.classpath
+.project
+.factorypath
+*.swp
+*~
+
+# --- OS ---------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Logs / temp ------------------------------------------------------------
+logs/
+*.log
+tmp/
+*.tmp
+
+# --- Docker / local data ----------------------------------------------------
+# Named volumes hold all runtime data, so nothing container-related should ever
+# land in the working tree. These patterns guard against accidental bind mounts.
+docker-data/
+*.pid

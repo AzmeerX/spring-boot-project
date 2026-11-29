@@ -1,0 +1,490 @@
+# Raahi — Ride-Hailing Backend
+
+A production-quality ride-hailing backend, built one service at a time.
+
+**Milestone 1 (this milestone): the Trip Service**, plus the local
+infrastructure the Dispatch and Payment services will plug into.
+
+Everything runs on your machine, in Docker, for free: no AWS account, no cloud
+hosting, no paid APIs, no external databases.
+
+---
+
+## Table of contents
+
+1. [What is implemented](#what-is-implemented)
+2. [Technology](#technology)
+3. [Prerequisites](#prerequisites)
+4. [Quick start](#quick-start)
+5. [Verify it works](#verify-it-works)
+6. [API reference](#api-reference)
+7. [Running the tests](#running-the-tests)
+8. [Configuration](#configuration)
+9. [Project layout](#project-layout)
+10. [Design highlights](#design-highlights)
+11. [Troubleshooting](#troubleshooting)
+12. [Known limitations](#known-limitations)
+13. [Next milestone](#next-milestone)
+
+---
+
+## What is implemented
+
+| Capability | Endpoint | Notes |
+|---|---|---|
+| Request a ride | `POST /api/v1/trips` | validates input, computes Haversine distance, prices the trip |
+| Read a trip | `GET /api/v1/trips/{id}` | returns the current state and the legal next states |
+| Cancel a trip | `POST /api/v1/trips/{id}/cancel` | optional reason, enforces the lifecycle |
+
+Infrastructure running locally:
+
+* **PostgreSQL 16** — system of record, persistent volume, `pg_isready` health check.
+* **DynamoDB Local** — hot/geo store for driver locations (milestone 2), on-disk persistence.
+* **ElasticMQ** — SQS-compatible queue with `trip-events`, `dispatch-commands`,
+  `payment-commands` and a DLQ per queue (milestone 2+).
+* **Trip Service** — Java 8 / Spring Boot 2.7.18, built and run by Maven inside Docker.
+
+---
+
+## Technology
+
+| Concern | Choice | Version |
+|---|---|---|
+| Language | Java | 8 (`1.8`) |
+| Framework | Spring Boot (web, data-jpa, validation, actuator) | 2.7.18 |
+| Build | Maven (`maven:3.9.9-eclipse-temurin-8` in Docker) | 3.9.9 |
+| Database | PostgreSQL | 16 (alpine) |
+| Migrations | Flyway | 9.22.3 (last line supporting Java 8) |
+| NoSQL (local) | DynamoDB Local | `latest` |
+| Messaging (local) | ElasticMQ (SQS API) | `elasticmq-native` |
+| Tests | JUnit 5 + Mockito + AssertJ, Spring `MockMvc`, `TestRestTemplate` | Boot-managed |
+| Orchestration | Docker Compose | v2 |
+
+---
+
+## Prerequisites
+
+* **Docker Desktop** (or Docker Engine + Compose v2) with the daemon running.
+* That is all. **Java and Maven are not required on the host** — the build and
+  the tests run in containers.
+* Optional: `curl` for the smoke test, Postman for the included collection.
+
+Ports used on the host (all overridable in `.env`):
+`8080` (trip-service), `5432` (postgres), `8000` (dynamodb), `9324`/`9325` (elasticmq).
+
+---
+
+## Quick start
+
+```bash
+# from the repository root
+docker compose up --build
+```
+
+Wait for `raahi-trip-service` to become healthy, then the API is at
+<http://localhost:8080>.
+
+```bash
+docker compose ps                      # every service should be "healthy"
+curl http://localhost:8080/actuator/health
+```
+
+Detached mode and logs:
+
+```bash
+docker compose up --build -d
+docker compose logs -f trip-service
+```
+
+Stop:
+
+```bash
+docker compose down          # keeps data
+docker compose down -v       # also deletes volumes (database + Maven cache)
+```
+
+### Changing configuration
+
+```bash
+cp .env.example .env         # edit ports, credentials, fare rates
+docker compose up --build
+```
+
+`docker compose up` works without a `.env` file: every value has a default in
+`docker-compose.yml`.
+
+---
+
+## Verify it works
+
+```bash
+./scripts/smoke-test.sh
+```
+
+The script exercises the health endpoint, a full create → read → cancel cycle,
+a second cancellation (expects 409) and two validation failures (expects 400 and
+404), printing each request and response. It exits non-zero on the first
+unexpected status.
+
+### Recorded run (Milestone 1, on this machine)
+
+Stack: `docker compose up --build -d` — four containers healthy
+(`raahi-postgres`, `raahi-dynamodb`, `raahi-elasticmq`, `raahi-trip-service`).
+
+```
+GET /actuator/health                        -> 200 {"status":"UP","groups":["liveness","readiness"]}
+
+POST /api/v1/trips                          -> 201, Location: http://localhost:8080/api/v1/trips/9116dac1-...
+{"id":"9116dac1-59c8-4391-85d0-f17dc9f05383","riderId":"3f0c8f4e-24b0-4a4e-9f2a-4b1c9d7e5a11",
+ "status":"REQUESTED","pickup":{"latitude":25.080000,"longitude":55.140000},
+ "dropoff":{"latitude":25.253174,"longitude":55.365673},"distanceKm":29.78,
+ "estimatedDurationMinutes":71.5,"fare":{"amount":35.06,"currency":"AED"},
+ "requestedAt":"2026-11-29T07:32:38.480Z","updatedAt":"2026-11-29T07:32:38.480Z",
+ "allowedNextStatuses":["MATCHING","CANCELLED"]}
+
+GET /api/v1/trips/{id}                      -> 200, status REQUESTED (same trip)
+
+POST /api/v1/trips/{id}/cancel              -> 200
+ "status":"CANCELLED","cancelledAt":"2026-11-29T07:32:47.518Z",
+ "cancellationReason":"Rider changed plans","allowedNextStatuses":[]
+
+POST /api/v1/trips/{id}/cancel  (again)     -> 409
+{"code":"INVALID_TRIP_STATE","message":"Trip 9116dac1-... is already CANCELLED;
+ allowed next statuses are []","path":"/api/v1/trips/9116dac1-.../cancel"}
+
+POST /api/v1/trips  (lat 91, lon 181)       -> 400 VALIDATION_FAILED
+ "fieldErrors":[{"field":"dropoffLongitude","message":"must be less than or equal to 180"},
+                {"field":"pickupLatitude","message":"must be less than or equal to 90"}]
+
+POST /api/v1/trips  (only pickupLatitude)   -> 400 VALIDATION_FAILED, 4 missing fields listed
+
+POST /api/v1/trips  (pickup == dropoff)     -> 400 INVALID_TRIP_REQUEST
+ "Pickup and dropoff locations must be different"
+
+GET /api/v1/trips/00000000-0000-0000-0000-000000000000 -> 404 TRIP_NOT_FOUND
+
+GET /api/v1/trips/not-a-uuid                -> 400 INVALID_PARAMETER (not a 500)
+```
+
+Persisted state after the run:
+
+```
+flyway_schema_history:  version 1 | create trips table | success = t
+trips: id=9116dac1-..., status=CANCELLED, distance_km=29.78, fare_amount=35.06,
+       currency=AED, requested_at=2026-11-29 07:32:38.48,
+       cancelled_at=2026-11-29 07:32:47.518, version=1
+```
+
+Infrastructure checks:
+
+```
+ElasticMQ  GET /?Action=ListQueues -> 6 queues: trip-events, dispatch-commands,
+           payment-commands (+ -dlq each)
+DynamoDB   POST ListTables          -> {"TableNames":[]}   (reachable; tables arrive in M2)
+```
+
+Manual check — see [API reference](#api-reference) for request bodies:
+
+```bash
+# create
+curl -i -X POST http://localhost:8080/api/v1/trips \
+  -H 'Content-Type: application/json' \
+  -d '{"riderId":"3f0c8f4e-24b0-4a4e-9f2a-4b1c9d7e5a11",
+       "pickupLatitude":25.080000,"pickupLongitude":55.140000,
+       "dropoffLatitude":25.253174,"dropoffLongitude":55.365673}'
+```
+
+Postman: import `postman/Raahi-Trip-Service.postman_collection.json`. The
+"Create a trip" request stores the new id in a collection variable, so the
+follow-up requests work without copy/paste.
+
+---
+
+## API reference
+
+Base path: `/api/v1`. All requests and responses are `application/json`.
+All timestamps are UTC ISO-8601 (`2026-11-28T16:02:11Z`). Identifiers are UUIDs.
+
+### `POST /api/v1/trips` — request a ride
+
+| Field | Type | Rules |
+|---|---|---|
+| `riderId` | UUID | required |
+| `pickupLatitude` | decimal | required, −90 … 90, max 6 decimals |
+| `pickupLongitude` | decimal | required, −180 … 180, max 6 decimals |
+| `dropoffLatitude` | decimal | required, −90 … 90, max 6 decimals |
+| `dropoffLongitude` | decimal | required, −180 … 180, max 6 decimals |
+
+Responses: **201** with a `Location` header; **400** `VALIDATION_FAILED`
+(field errors per field), `INVALID_PAYLOAD` (malformed JSON, unknown property),
+or `INVALID_TRIP_REQUEST` (pickup identical to dropoff).
+
+### `GET /api/v1/trips/{id}` — retrieve a trip
+
+**200** with the trip; **400** `INVALID_PARAMETER` for a non-UUID id;
+**404** `TRIP_NOT_FOUND`.
+
+### `POST /api/v1/trips/{id}/cancel` — cancel a trip
+
+Body is optional: `{"reason": "..."}` (max 255 chars) is stored when supplied.
+**200** with the updated trip; **404** `TRIP_NOT_FOUND`;
+**409** `INVALID_TRIP_STATE` when the lifecycle does not allow cancelling
+(e.g. already cancelled, or completed).
+
+### Trip lifecycle
+
+```
+REQUESTED → MATCHING → DRIVER_ASSIGNED → DRIVER_ARRIVING → IN_PROGRESS → COMPLETED
+     ↘          ↘              ↘                 ↘
+      └──────────┴──────────────┴─────────────────┴──→ CANCELLED
+```
+
+`COMPLETED` and `CANCELLED` are terminal. Cancellation is possible up to and
+including `DRIVER_ARRIVING`; once a ride is `IN_PROGRESS` it must run to
+`COMPLETED`. The response's `allowedNextStatuses` tells a client what is legal
+right now, so the lifecycle is not duplicated in UI code.
+
+### Trip representation
+
+```json
+{
+  "id": "8f14e45f-ea3a-4c2d-9e3f-2b6a1d4c7e90",
+  "riderId": "3f0c8f4e-24b0-4a4e-9f2a-4b1c9d7e5a11",
+  "status": "REQUESTED",
+  "pickup":     { "latitude": 25.080000, "longitude": 55.140000 },
+  "dropoff":    { "latitude": 25.253174, "longitude": 55.365673 },
+  "distanceKm": 29.78,
+  "estimatedDurationMinutes": 71.5,
+  "fare": { "amount": 35.06, "currency": "AED" },
+  "requestedAt": "2026-11-28T16:02:11.482Z",
+  "updatedAt": "2026-11-28T16:02:11.482Z",
+  "allowedNextStatuses": ["MATCHING", "CANCELLED"]
+}
+```
+
+`cancelledAt` and `cancellationReason` appear only once a trip is cancelled.
+
+### Error representation
+
+Every failure uses one shape, with a stable machine-readable `code`:
+
+```json
+{
+  "timestamp": "2026-11-28T16:02:11.482Z",
+  "status": 400,
+  "error": "Bad Request",
+  "code": "VALIDATION_FAILED",
+  "message": "Request validation failed",
+  "path": "/api/v1/trips",
+  "fieldErrors": [
+    { "field": "pickupLatitude", "message": "must be less than or equal to 90" }
+  ]
+}
+```
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_FAILED` | bean validation failed, see `fieldErrors` |
+| 400 | `INVALID_PAYLOAD` | body missing/malformed, or unknown property |
+| 400 | `INVALID_PARAMETER` | path/query parameter failed to parse |
+| 400 | `INVALID_TRIP_REQUEST` | valid shape, impossible request (same pickup/dropoff) |
+| 404 | `TRIP_NOT_FOUND` | no trip with that id |
+| 409 | `INVALID_TRIP_STATE` | lifecycle does not allow the transition |
+| 500 | `INTERNAL_ERROR` | unexpected server error (details logged, not returned) |
+
+### How the fare is computed
+
+```
+distance  = haversine(pickup, dropoff)                        [km, 2 dp]
+duration  = distance / average-speed-kmh * 60                 [min, 1 dp]
+amount    = max(minimum-fare,
+                base-fare + per-kilometer·distance + per-minute·duration)
+```
+
+Defaults (all configurable through `.env`): base `2.00`, per km `0.75`,
+per minute `0.15`, minimum `3.50`, currency `AED`, average speed `25` km/h.
+Monetary values are `BigDecimal` rounded once, half-up.
+
+---
+
+## Running the tests
+
+```bash
+# Unit tests: domain, service and web layer. No database needed.
+docker run --rm \
+  -v "$PWD/trip-service:/workspace" -w /workspace \
+  -v raahi_maven-repository:/root/.m2 \
+  maven:3.9.9-eclipse-temurin-8 mvn -B test
+
+# Unit + integration tests, against the real PostgreSQL 16 container.
+docker compose --profile test run --rm trip-tests
+```
+
+The split is deliberate:
+
+| Suite | Trigger | Infrastructure |
+|---|---|---|
+| `HaversineTest`, `FareCalculatorTest`, `TripTest`, `TripStatusTest` | `mvn test` | none |
+| `TripServiceTest` (Mockito) | `mvn test` | none |
+| `TripControllerTest` (`@WebMvcTest`) | `mvn test` | none |
+| `TripApiIT` (`@SpringBootTest`, real HTTP + real PostgreSQL) | `mvn verify` | PostgreSQL 16 |
+
+Integration tests are suffixed `*IT` and bound to Maven Failsafe, so `mvn test`
+can never report green while silently skipping them. Both suites run with
+`-Duser.timezone=Asia/Karachi` (see `pom.xml`) so any timestamp handling that
+leaks the JVM zone fails instead of passing by accident in a UTC container.
+
+### Recorded result (final code)
+
+```
+docker compose --profile test run --rm trip-tests      -> BUILD SUCCESS
+
+com.raahi.trip.api.TripControllerTest         14 tests   0 failures
+com.raahi.trip.domain.FareCalculatorTest       6 tests   0 failures
+com.raahi.trip.domain.HaversineTest           10 tests   0 failures
+com.raahi.trip.domain.TripStatusTest          14 tests   0 failures
+com.raahi.trip.domain.TripTest                10 tests   0 failures
+com.raahi.trip.service.TripServiceTest         9 tests   0 failures
+                                            ---------
+                                              63 tests   0 failures / 0 errors / 0 skipped   (surefire)
+
+com.raahi.trip.integration.TripApiIT          11 tests   0 failures / 0 errors / 0 skipped   (failsafe)
+```
+
+What the integration suite actually covers, end to end: full
+create → retrieve → cancel cycle over HTTP and PostgreSQL, persisted state and
+`@Version` bump, duplicate cancellation (409), out-of-range coordinates,
+missing fields, identical endpoints, unknown id (404), malformed id (400),
+Flyway history, UTC storage checked against the database's own `now()`, and the
+`ck_trips_status` CHECK constraint rejecting a status the enum does not know.
+
+Test reports land in `trip-service/target/surefire-reports` (unit) and
+`trip-service/target/failsafe-reports` (integration).
+
+---
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` | `raahi` / `raahi` / `raahi_local_password` | database and credentials (dev only) |
+| `POSTGRES_PORT` | `5432` | host port for PostgreSQL |
+| `POSTGRES_TEST_DB` | `raahi_test` | database used by the integration suite |
+| `DYNAMODB_PORT` | `8000` | host port for DynamoDB Local |
+| `SQS_PORT` / `SQS_UI_PORT` | `9324` / `9325` | host ports for ElasticMQ |
+| `TRIP_SERVICE_PORT` | `8080` | host port for the API |
+| `DB_POOL_MAX_SIZE` | `10` | HikariCP pool size |
+| `FARE_BASE_FARE` | `2.00` | base fare |
+| `FARE_PER_KILOMETER` | `0.75` | per-km rate |
+| `FARE_PER_MINUTE` | `0.15` | per-minute rate |
+| `FARE_MINIMUM_FARE` | `3.50` | fare floor |
+| `FARE_CURRENCY` | `AED` | ISO 4217 code |
+| `ETA_AVERAGE_SPEED_KMH` | `25` | distance → duration |
+| `RAAHI_SQS_ENDPOINT` / `RAAHI_DYNAMODB_ENDPOINT` | container URLs | wired for milestone 2/3, unused today |
+
+Spring Boot's own overrides work too, e.g. `SPRING_DATASOURCE_URL`,
+`SPRING_PROFILES_ACTIVE`.
+
+---
+
+## Project layout
+
+```
+.
+├── docker-compose.yml            # postgres, dynamodb, elasticmq, trip-service, trip-tests
+├── .env.example                  # every configurable value, documented
+├── README.md / AGENTS.md
+├── docs/
+│   ├── ARCHITECTURE.md           # design decisions and rationale
+│   └── ROADMAP.md                # milestones 2–4
+├── docker/
+│   ├── postgres/init/            # creates raahi_test on first boot
+│   └── elasticmq/elasticmq.conf  # queues + DLQs
+├── postman/Raahi-Trip-Service.postman_collection.json
+├── scripts/smoke-test.sh
+└── trip-service/
+    ├── Dockerfile                # multi-stage: Maven build → Java 8 JRE runtime
+    ├── pom.xml
+    └── src
+        ├── main/java/com/raahi/trip/{api,config,domain,repository,service}
+        ├── main/resources/application.yml
+        ├── main/resources/db/migration/V1__create_trips_table.sql
+        └── test/java/com/raahi/trip/{domain,service,api,integration}
+```
+
+---
+
+## Design highlights
+
+* **Controller / service / repository separation with a real domain layer.**
+  The lifecycle lives in `Trip` + `TripStatus` (an immutable transition table),
+  not in the controller or in SQL triggers. Controllers only translate.
+* **DTOs, never entities, on the wire.** The persistence model can change
+  without breaking clients.
+* **One error contract** (`ApiError`) with stable codes, produced in a single
+  `@RestControllerAdvice`; unexpected exceptions are logged and returned as a
+  generic 500 without internals.
+* **Money is `BigDecimal`, time is `Instant`.** `Clock` is injected so
+  time-dependent behaviour is deterministic in tests.
+* **Configurable pricing** — rates are environment variables, not constants.
+* **Schema owned by Flyway** (`ddl-auto: validate`): the application refuses to
+  start if entity and schema diverge.
+* **Database as a second line of defence** — CHECK constraints mirror the
+  application rules (coordinate ranges, allowed statuses, non-negative money).
+* **Optimistic locking** (`@Version`) on trips, so concurrent cancellations from
+  two devices cannot both win.
+* **Persistence for everything** — PostgreSQL, DynamoDB and ElasticMQ all use
+  named volumes; `docker compose down` keeps data.
+
+`docs/ARCHITECTURE.md` explains the reasoning behind each of these.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| `port is already allocated` on 5432 | a local PostgreSQL is running — set `POSTGRES_PORT=5433` in `.env` |
+| `trip-service` restarts, logs show `Connection refused` | PostgreSQL was not healthy yet; Compose waits for the health check, so check `docker compose ps` and the postgres logs |
+| `Schema-validation: missing table [trips]` | Flyway did not run — check `SPRING_DATASOURCE_*` and the `flyway_schema_history` table |
+| Integration tests fail with `relation "trips" does not exist` | the `raahi_test` database was never created: init scripts only run on an empty volume — `docker compose down -v` once |
+| First `docker compose up --build` is slow | Maven downloads dependencies into a build cache; later builds are fast |
+| `docker compose` says the command is unknown | Compose v2 is required (`docker compose`, not `docker-compose`) |
+| Container exits with `Improperly specified VM option 'MaxRAMPercentage=75'` | on Java 8 that flag is a `double`; the value must be `75.0` (already correct in the Dockerfile — relevant only if you edit `JAVA_OPTS`) |
+
+---
+
+## Known limitations
+
+* **No authentication/authorisation.** `riderId` is taken from the request body;
+  milestone 4 replaces it with a JWT subject.
+* **No idempotency keys.** A retried `POST /api/v1/trips` creates a second trip.
+* **No driver assignment, no events published yet** — those are milestone 2;
+  the queues and DynamoDB are running but unused by the application.
+* **Fare is an estimate only**: straight-line distance, no traffic, surge,
+  tolls, waiting charges or cancellation fees.
+* **No pagination/list endpoints** (`GET /api/v1/riders/{id}/trips` is
+  deliberately deferred to milestone 2, where rider history belongs).
+* **Single currency per deployment**, configured globally rather than per market.
+* **Flyway logs an upgrade warning on PostgreSQL 16.** Flyway 9.22.3 is the last
+  line that runs on Java 8 and it officially supports PostgreSQL 15. Against 16
+  it warns (`Flyway upgrade recommended: PostgreSQL 16 is newer...`) and applies
+  migrations correctly — verified: `V1` applied on PostgreSQL 16.16. Flyway 10+
+  supports 16 but needs Java 17, which the platform constraints rule out.
+* **DynamoDB Local runs as root in Compose** because the named volume is created
+  root-owned; acceptable for a local emulator only.
+* **No rate limiting, no request tracing, no metrics export** yet (milestone 4).
+* **Optimistic-lock conflicts surface as a generic 500** until milestone 4 maps
+  `ObjectOptimisticLockingFailureException` to 409.
+
+---
+
+## Next milestone
+
+**Milestone 2 — Dispatch Service**: driver availability, live locations in
+DynamoDB, geohash-based matching, and the first real event flow
+(`trip.requested` → `dispatch-commands` → `trip.driver-assigned`), which will
+drive the existing state machine through `MATCHING` → `DRIVER_ASSIGNED`.
+
+See `docs/ROADMAP.md` for the full plan, including the transactional outbox and
+the concurrency test that stops one driver being assigned to two riders.

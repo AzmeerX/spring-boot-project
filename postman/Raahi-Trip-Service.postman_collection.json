@@ -1,0 +1,312 @@
+{
+  "info": {
+    "name": "Raahi — Trip Service (Milestone 1)",
+    "description": "Trip Service API for the Raahi ride-hailing platform.\n\nEndpoints implemented in Milestone 1:\n- POST   /api/v1/trips                 Create a ride (validates input, computes Haversine distance and a fare estimate)\n- GET    /api/v1/trips/{id}            Retrieve a trip\n- POST   /api/v1/trips/{id}/cancel     Cancel a trip (enforces the lifecycle)\n\nRun the stack first:\n    docker compose up --build\n\nThen select the \"Raahi (local)\" environment and send the requests in order.\n\"Create a trip\" stores the returned id in the {{tripId}} collection variable, so the follow-up requests work without copy/paste.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:8080",
+      "type": "string"
+    },
+    {
+      "key": "riderId",
+      "value": "3f0c8f4e-24b0-4a4e-9f2a-4b1c9d7e5a11",
+      "type": "string"
+    },
+    {
+      "key": "tripId",
+      "value": "",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "Health",
+      "item": [
+        {
+          "name": "Actuator health",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/actuator/health",
+              "host": ["{{baseUrl}}"],
+              "path": ["actuator", "health"]
+            },
+            "description": "Liveness/readiness probe. Reports DOWN when PostgreSQL is unreachable."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Trips",
+      "item": [
+        {
+          "name": "Create a trip",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('201 Created', function () {",
+                  "    pm.response.to.have.status(201);",
+                  "});",
+                  "",
+                  "pm.test('Location header points at the new trip', function () {",
+                  "    pm.expect(pm.response.headers.get('Location')).to.include('/api/v1/trips/');",
+                  "});",
+                  "",
+                  "pm.test('Trip starts in REQUESTED', function () {",
+                  "    pm.expect(pm.response.json().status).to.eql('REQUESTED');",
+                  "});",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.collectionVariables.set('tripId', body.id);",
+                  "console.log('tripId =', body.id, 'fare =', body.fare.amount, body.fare.currency);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"riderId\": \"{{riderId}}\",\n  \"pickupLatitude\": 25.080000,\n  \"pickupLongitude\": 55.140000,\n  \"dropoffLatitude\": 25.253174,\n  \"dropoffLongitude\": 55.365673\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/trips",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "trips"]
+            },
+            "description": "Creates a ride request.\n\nSaves the new trip id into {{tripId}} for the other requests.\n\nExpected: 201 Created with a Location header and a fare estimate (29.78 km, AED 35.06 with the default rates)."
+          },
+          "response": []
+        },
+        {
+          "name": "Get trip by id",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/trips/{{tripId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "trips", "{{tripId}}"]
+            },
+            "description": "Expected: 200 OK with the trip, or 404 TRIP_NOT_FOUND."
+          },
+          "response": []
+        },
+        {
+          "name": "Cancel trip",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reason\": \"Rider changed plans\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/trips/{{tripId}}/cancel",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "trips", "{{tripId}}", "cancel"]
+            },
+            "description": "The body is optional. Expected: 200 OK with status CANCELLED, cancelledAt set and allowedNextStatuses empty."
+          },
+          "response": []
+        },
+        {
+          "name": "Cancel trip again (expect 409)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('409 Conflict', function () {",
+                  "    pm.response.to.have.status(409);",
+                  "});",
+                  "",
+                  "pm.test('Error code is INVALID_TRIP_STATE', function () {",
+                  "    pm.expect(pm.response.json().code).to.eql('INVALID_TRIP_STATE');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/trips/{{tripId}}/cancel",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "trips", "{{tripId}}", "cancel"]
+            },
+            "description": "CANCELLED is terminal, so a second cancellation must not overwrite the first. Expected: 409 INVALID_TRIP_STATE."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Validation",
+      "item": [
+        {
+          "name": "Create trip — latitude out of range (expect 400)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('400 Bad Request', function () {",
+                  "    pm.response.to.have.status(400);",
+                  "});",
+                  "",
+                  "pm.test('Reports the offending field', function () {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.code).to.eql('VALIDATION_FAILED');",
+                  "    pm.expect(body.fieldErrors.map(e => e.field)).to.include('pickupLatitude');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"riderId\": \"{{riderId}}\",\n  \"pickupLatitude\": 91.0,\n  \"pickupLongitude\": 55.140000,\n  \"dropoffLatitude\": 25.253174,\n  \"dropoffLongitude\": 55.365673\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/trips",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "trips"]
+            },
+            "description": "Latitude must be within [-90, 90]. Expected: 400 VALIDATION_FAILED with a field error for pickupLatitude."
+          },
+          "response": []
+        },
+        {
+          "name": "Create trip — missing required fields (expect 400)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"pickupLatitude\": 25.08\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/trips",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "trips"]
+            },
+            "description": "Expected: 400 VALIDATION_FAILED listing riderId and the three missing coordinates."
+          },
+          "response": []
+        },
+        {
+          "name": "Create trip — identical pickup and dropoff (expect 400)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"riderId\": \"{{riderId}}\",\n  \"pickupLatitude\": 25.08,\n  \"pickupLongitude\": 55.14,\n  \"dropoffLatitude\": 25.08,\n  \"dropoffLongitude\": 55.14\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/trips",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "trips"]
+            },
+            "description": "Semantically invalid: a zero-length trip cannot be priced. Expected: 400 INVALID_TRIP_REQUEST."
+          },
+          "response": []
+        },
+        {
+          "name": "Get trip — unknown id (expect 404)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/trips/00000000-0000-0000-0000-000000000000",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "trips", "00000000-0000-0000-0000-000000000000"]
+            },
+            "description": "Expected: 404 TRIP_NOT_FOUND."
+          },
+          "response": []
+        },
+        {
+          "name": "Get trip — malformed id (expect 400)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/trips/not-a-uuid",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "trips", "not-a-uuid"]
+            },
+            "description": "Expected: 400 INVALID_PARAMETER (not a 500)."
+          },
+          "response": []
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,94 @@
+server:
+  port: ${SERVER_PORT:8080}
+  shutdown: graceful
+  error:
+    include-message: never
+    include-stacktrace: never
+
+spring:
+  application:
+    name: trip-service
+
+  datasource:
+    # Every connection detail comes from the environment; application.yml only
+    # supplies local-development defaults. Nothing is hardcoded in source.
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/raahi}
+    username: ${SPRING_DATASOURCE_USERNAME:raahi}
+    password: ${SPRING_DATASOURCE_PASSWORD:raahi_local_password}
+    driver-class-name: org.postgresql.Driver
+    hikari:
+      pool-name: raahi-trip-pool
+      maximum-pool-size: ${DB_POOL_MAX_SIZE:10}
+      minimum-idle: 2
+      connection-timeout: 5000
+      validation-timeout: 3000
+
+  jpa:
+    open-in-view: false
+    # Flyway owns the schema. Hibernate only verifies that the mapping matches it,
+    # so a mismatch fails fast at startup instead of at the first query.
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+        format_sql: false
+    show-sql: false
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: false
+    validate-on-migrate: true
+
+  jackson:
+    default-property-inclusion: non_null
+    serialization:
+      write-dates-as-timestamps: false
+      write-enums-using-to-string: true
+    deserialization:
+      fail-on-unknown-properties: true
+
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+  info:
+    env:
+      enabled: true
+
+info:
+  app:
+    name: Raahi Trip Service
+    version: 1.0.0
+    milestone: M1
+
+# Fare model. Tune per market without touching code:
+#   amount = max(minimum-fare, base-fare + per-kilometer*km + per-minute*min)
+raahi:
+  fare:
+    base-fare: ${FARE_BASE_FARE:2.00}
+    per-kilometer: ${FARE_PER_KILOMETER:0.75}
+    per-minute: ${FARE_PER_MINUTE:0.15}
+    minimum-fare: ${FARE_MINIMUM_FARE:3.50}
+    currency: ${FARE_CURRENCY:AED}
+  eta:
+    # Average door-to-door speed used to turn distance into ETA.
+    average-speed-kmh: ${ETA_AVERAGE_SPEED_KMH:25}
+
+logging:
+  level:
+    root: INFO
+    com.raahi.trip: INFO
+    org.flywaydb: INFO
+    org.hibernate.SQL: WARN
