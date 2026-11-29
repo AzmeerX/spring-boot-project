@@ -219,6 +219,28 @@ Responses: **201** with a `Location` header; **400** `VALIDATION_FAILED`
 (field errors per field), `INVALID_PAYLOAD` (malformed JSON, unknown property),
 or `INVALID_TRIP_REQUEST` (pickup identical to dropoff).
 
+**Optional `Idempotency-Key` header** (max 255 characters) makes the call safe to
+retry:
+
+| Situation | Result |
+|---|---|
+| key + same payload as before | **201** with the *original* trip, `X-Idempotency-Replayed: true`, no new row |
+| key + different payload | **409** `IDEMPOTENCY_KEY_CONFLICT` (a key identifies one request, not a channel) |
+| same key sent concurrently | exactly one trip is created; every caller receives that trip, one without the replay header and the rest with it |
+| no key | normal behaviour: each request creates its own trip |
+
+```bash
+curl -i -X POST http://localhost:8080/api/v1/trips \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: 4d0f8c1e-2c3a-4b5d-9e6f-7a8b9c0d1e2f' \
+  -d '{"riderId":"3f0c8f4e-24b0-4a4e-9f2a-4b1c9d7e5a11", ... }'
+```
+
+Keys are persisted in PostgreSQL (`idempotency_keys`), so a replay still works
+after a restart or against a second instance. Keys are trimmed, and equivalent
+decimal spellings of the same coordinates (`25.080000` vs `25.08`) hash to the
+same fingerprint — a retry with reformatted numbers is a replay, not a conflict.
+
 ### `GET /api/v1/trips/{id}` — retrieve a trip
 
 **200** with the trip; **400** `INVALID_PARAMETER` for a non-UUID id;
@@ -290,6 +312,8 @@ Every failure uses one shape, with a stable machine-readable `code`:
 | 400 | `INVALID_TRIP_REQUEST` | valid shape, impossible request (same pickup/dropoff) |
 | 404 | `TRIP_NOT_FOUND` | no trip with that id |
 | 409 | `INVALID_TRIP_STATE` | lifecycle does not allow the transition |
+| 409 | `CONCURRENT_MODIFICATION` | another request changed the trip first (`@Version` conflict); reload and retry |
+| 409 | `IDEMPOTENCY_KEY_CONFLICT` | the idempotency key was already used for a different payload |
 | 500 | `INTERNAL_ERROR` | unexpected server error (details logged, not returned) |
 
 ### How the fare is computed
@@ -457,8 +481,8 @@ Spring Boot's own overrides work too, e.g. `SPRING_DATASOURCE_URL`,
 ## Known limitations
 
 * **No authentication/authorisation.** `riderId` is taken from the request body;
-  milestone 4 replaces it with a JWT subject.
-* **No idempotency keys.** A retried `POST /api/v1/trips` creates a second trip.
+  milestone 4 replaces it with a JWT subject. Until then an idempotency key is
+  trusted as much as the rider id is.
 * **No driver assignment, no events published yet** — those are milestone 2;
   the queues and DynamoDB are running but unused by the application.
 * **Fare is an estimate only**: straight-line distance, no traffic, surge,
@@ -474,8 +498,12 @@ Spring Boot's own overrides work too, e.g. `SPRING_DATASOURCE_URL`,
 * **DynamoDB Local runs as root in Compose** because the named volume is created
   root-owned; acceptable for a local emulator only.
 * **No rate limiting, no request tracing, no metrics export** yet (milestone 4).
-* **Optimistic-lock conflicts surface as a generic 500** until milestone 4 maps
-  `ObjectOptimisticLockingFailureException` to 409.
+* **Idempotency rows are never pruned.** The `idx_idempotency_keys_created_at`
+  index exists for a retention job (drop keys older than the replay window,
+  e.g. 24 h); until that job exists the table grows with traffic.
+* **Idempotency covers `POST /api/v1/trips` only.** Cancel is naturally
+  idempotent in effect (CANCELLED is terminal) but returns 409 on repeat rather
+  than replaying the original response.
 
 ---
 

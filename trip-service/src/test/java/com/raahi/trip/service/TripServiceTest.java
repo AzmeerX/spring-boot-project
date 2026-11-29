@@ -5,6 +5,7 @@ import com.raahi.trip.domain.FareEstimate;
 import com.raahi.trip.domain.GeoPoint;
 import com.raahi.trip.domain.Trip;
 import com.raahi.trip.domain.TripStatus;
+import com.raahi.trip.domain.exception.IdempotencyKeyConflictException;
 import com.raahi.trip.domain.exception.InvalidTripRequestException;
 import com.raahi.trip.domain.exception.InvalidTripStateException;
 import com.raahi.trip.domain.exception.TripNotFoundException;
@@ -27,6 +28,8 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -48,12 +51,15 @@ class TripServiceTest {
     @Mock
     private FareCalculator fareCalculator;
 
+    @Mock
+    private IdempotencyGuard idempotencyGuard;
+
     private TripService tripService;
 
     @BeforeEach
     void setUp() {
         Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
-        tripService = new TripService(tripRepository, fareCalculator, clock);
+        tripService = new TripService(tripRepository, fareCalculator, idempotencyGuard, clock);
     }
 
     private Trip requestedTrip() {
@@ -180,5 +186,105 @@ class TripServiceTest {
                 .isInstanceOf(InvalidTripStateException.class);
 
         assertThat(trip.getStatus()).isEqualTo(TripStatus.COMPLETED);
+    }
+
+    // ---------------------------------------------------------------------
+    // Idempotent creation
+    // ---------------------------------------------------------------------
+
+    @Test
+    @DisplayName("without a key the guard is never consulted and a trip is created")
+    void createTripWithoutKeyDoesNotTouchTheGuard() {
+        given(fareCalculator.estimate(PICKUP, DROPOFF)).willReturn(ESTIMATE);
+        given(tripRepository.save(any(Trip.class))).willAnswer(invocation -> invocation.getArgument(0));
+
+        TripCreationResult result = tripService.createTrip(RIDER_ID, PICKUP, DROPOFF, null);
+
+        assertThat(result.isReplayed()).isFalse();
+        assertThat(result.getTrip().getStatus()).isEqualTo(TripStatus.REQUESTED);
+        verifyNoInteractions(idempotencyGuard);
+    }
+
+    @Test
+    @DisplayName("a blank key is treated as no key")
+    void blankKeyIsIgnored() {
+        given(fareCalculator.estimate(PICKUP, DROPOFF)).willReturn(ESTIMATE);
+        given(tripRepository.save(any(Trip.class))).willAnswer(invocation -> invocation.getArgument(0));
+
+        tripService.createTrip(RIDER_ID, PICKUP, DROPOFF, "   ");
+
+        verifyNoInteractions(idempotencyGuard);
+    }
+
+    @Test
+    @DisplayName("with a free key: reserves, creates the trip, then completes the key")
+    void createTripWithFreeKeyReservesAndCompletes() {
+        given(fareCalculator.estimate(PICKUP, DROPOFF)).willReturn(ESTIMATE);
+        given(tripRepository.save(any(Trip.class))).willAnswer(invocation -> invocation.getArgument(0));
+        given(idempotencyGuard.reserve(eq("key-1"), eq(RIDER_ID), anyString(), eq(NOW)))
+                .willReturn(Optional.empty());
+
+        TripCreationResult result = tripService.createTrip(RIDER_ID, PICKUP, DROPOFF, "key-1");
+
+        assertThat(result.isReplayed()).isFalse();
+        verify(idempotencyGuard).reserve(eq("key-1"), eq(RIDER_ID), anyString(), eq(NOW));
+        verify(idempotencyGuard).complete("key-1", result.getTrip().getId());
+        verify(tripRepository).save(any(Trip.class));
+    }
+
+    @Test
+    @DisplayName("the reserved key and the trip are completed with the same id")
+    void completionReceivesThePersistedTripId() {
+        given(fareCalculator.estimate(PICKUP, DROPOFF)).willReturn(ESTIMATE);
+        given(tripRepository.save(any(Trip.class))).willAnswer(invocation -> invocation.getArgument(0));
+        given(idempotencyGuard.reserve(anyString(), any(UUID.class), anyString(), any(Instant.class)))
+                .willReturn(Optional.empty());
+
+        TripCreationResult result = tripService.createTrip(RIDER_ID, PICKUP, DROPOFF, " key-with-spaces ");
+
+        ArgumentCaptor<UUID> completedWith = ArgumentCaptor.forClass(UUID.class);
+        // The key is trimmed before it reaches the guard, so " key " and "key"
+        // are the same key.
+        verify(idempotencyGuard).reserve(eq("key-with-spaces"), eq(RIDER_ID), anyString(), any(Instant.class));
+        verify(idempotencyGuard).complete(eq("key-with-spaces"), completedWith.capture());
+        assertThat(completedWith.getValue()).isEqualTo(result.getTrip().getId());
+    }
+
+    @Test
+    @DisplayName("a known key returns the stored trip without pricing or persisting anything")
+    void createTripWithKnownKeyReplays() {
+        Trip existing = requestedTrip();
+        given(idempotencyGuard.reserve(anyString(), any(UUID.class), anyString(), any(Instant.class)))
+                .willReturn(Optional.of(existing.getId()));
+        given(tripRepository.findById(existing.getId())).willReturn(Optional.of(existing));
+
+        TripCreationResult result = tripService.createTrip(RIDER_ID, PICKUP, DROPOFF, "key-1");
+
+        assertThat(result.isReplayed()).isTrue();
+        assertThat(result.getTrip()).isSameAs(existing);
+        verify(tripRepository, never()).save(any(Trip.class));
+        verifyNoInteractions(fareCalculator);
+        verify(idempotencyGuard, never()).complete(anyString(), any(UUID.class));
+    }
+
+    @Test
+    @DisplayName("a key reused with a different payload propagates as a conflict")
+    void createTripWithConflictingKeyPropagates() {
+        given(idempotencyGuard.reserve(anyString(), any(UUID.class), anyString(), any(Instant.class)))
+                .willThrow(new IdempotencyKeyConflictException("key-1"));
+
+        assertThatThrownBy(() -> tripService.createTrip(RIDER_ID, PICKUP, DROPOFF, "key-1"))
+                .isInstanceOf(IdempotencyKeyConflictException.class);
+
+        verify(tripRepository, never()).save(any(Trip.class));
+    }
+
+    @Test
+    @DisplayName("the same pickup/dropoff rule still applies on the idempotent path")
+    void identicalEndpointsRejectedBeforeReserving() {
+        assertThatThrownBy(() -> tripService.createTrip(RIDER_ID, PICKUP, PICKUP, "key-1"))
+                .isInstanceOf(InvalidTripRequestException.class);
+
+        verifyNoInteractions(idempotencyGuard, fareCalculator, tripRepository);
     }
 }

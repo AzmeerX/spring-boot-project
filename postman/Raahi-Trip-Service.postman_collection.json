@@ -19,6 +19,11 @@
       "key": "tripId",
       "value": "",
       "type": "string"
+    },
+    {
+      "key": "idempotencyKey",
+      "value": "4d0f8c1e-2c3a-4b5d-9e6f-7a8b9c0d1e2f",
+      "type": "string"
     }
   ],
   "item": [
@@ -167,6 +172,164 @@
               "path": ["api", "v1", "trips", "{{tripId}}", "cancel"]
             },
             "description": "CANCELLED is terminal, so a second cancellation must not overwrite the first. Expected: 409 INVALID_TRIP_STATE."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Idempotency",
+      "item": [
+        {
+          "name": "Create trip with Idempotency-Key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('201 Created', function () {",
+                  "    pm.response.to.have.status(201);",
+                  "});",
+                  "",
+                  "pm.test('Not marked as a replay', function () {",
+                  "    pm.expect(pm.response.headers.get('X-Idempotency-Replayed')).to.be.undefined;",
+                  "});",
+                  "",
+                  "pm.collectionVariables.set('tripId', pm.response.json().id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{idempotencyKey}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"riderId\": \"{{riderId}}\",\n  \"pickupLatitude\": 25.080000,\n  \"pickupLongitude\": 55.140000,\n  \"dropoffLatitude\": 25.253174,\n  \"dropoffLongitude\": 55.365673\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/trips",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "trips"]
+            },
+            "description": "First request with this key: creates the trip. Expected 201, no X-Idempotency-Replayed header."
+          },
+          "response": []
+        },
+        {
+          "name": "Repeat the same request (expect replay)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('201 Created', function () {",
+                  "    pm.response.to.have.status(201);",
+                  "});",
+                  "",
+                  "pm.test('Marked as a replay', function () {",
+                  "    pm.expect(pm.response.headers.get('X-Idempotency-Replayed')).to.eql('true');",
+                  "});",
+                  "",
+                  "pm.test('Same trip id as the first call', function () {",
+                  "    pm.expect(pm.response.json().id).to.eql(pm.collectionVariables.get('tripId'));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{idempotencyKey}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"riderId\": \"{{riderId}}\",\n  \"pickupLatitude\": 25.080000,\n  \"pickupLongitude\": 55.140000,\n  \"dropoffLatitude\": 25.253174,\n  \"dropoffLongitude\": 55.365673\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/trips",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "trips"]
+            },
+            "description": "Byte-identical retry. Expected: 201 with the original trip and X-Idempotency-Replayed: true; no second row is created."
+          },
+          "response": []
+        },
+        {
+          "name": "Same key, different payload (expect 409)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('409 Conflict', function () {",
+                  "    pm.response.to.have.status(409);",
+                  "});",
+                  "",
+                  "pm.test('Error code is IDEMPOTENCY_KEY_CONFLICT', function () {",
+                  "    pm.expect(pm.response.json().code).to.eql('IDEMPOTENCY_KEY_CONFLICT');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{idempotencyKey}}"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"riderId\": \"{{riderId}}\",\n  \"pickupLatitude\": 24.860700,\n  \"pickupLongitude\": 67.001100,\n  \"dropoffLatitude\": 31.520400,\n  \"dropoffLongitude\": 74.358700\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/trips",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "trips"]
+            },
+            "description": "The key is already bound to a different ride. Expected: 409 IDEMPOTENCY_KEY_CONFLICT instead of silently replaying the earlier trip."
           },
           "response": []
         }

@@ -223,3 +223,26 @@ Concrete expectations when adding an endpoint:
 * **The Maven cache** is the named volume `raahi_maven-repository` (test runner)
   and a BuildKit cache mount (image build); the first run downloads
   dependencies, later runs are fast.
+
+### Idempotency and concurrency traps
+
+* **One transaction, or the guarantee is gone.** Reservation, trip insert and
+  key completion must stay inside the single `@Transactional` method
+  `TripService.createTrip(...)`. Splitting them (e.g. `REQUIRES_NEW` for the
+  reservation) reintroduces the window where a key exists without a trip.
+* **`ON CONFLICT DO NOTHING`, not a caught duplicate-key error.** In PostgreSQL
+  a failed INSERT aborts the whole transaction (25P02), so "insert, catch, then
+  read" cannot work inside one transaction. `ON CONFLICT DO NOTHING` returns 0
+  rows instead of throwing, which is what lets the loser read the winner's row.
+* **`ON CONFLICT DO NOTHING` makes the loser wait.** That is the intended
+  serialisation, not a hang: the loser blocks until the winner commits or rolls
+  back. Do not "fix" it with `SKIP LOCKED` — that would let two trips through.
+* **`ObjectOptimisticLockingFailureException` lives in `org.springframework.orm`;
+  the handler in `GlobalExceptionHandler` catches its parent
+  `org.springframework.dao.OptimisticLockingFailureException`** so version
+  mismatches detected at flush and at commit map to the same 409.
+* **Test cleanup order.** `idempotency_keys.trip_id` has a foreign key to
+  `trips`, so delete idempotency rows before trips, or cleanup fails.
+* **Concurrency tests must not sleep.** `TripConcurrencyIT` holds a row lock and
+  polls `pg_locks` for an ungranted lock before releasing it; that is the
+  deterministic way to force a stale write.

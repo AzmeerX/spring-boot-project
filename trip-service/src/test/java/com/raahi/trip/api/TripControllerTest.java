@@ -4,9 +4,11 @@ import com.raahi.trip.domain.FareEstimate;
 import com.raahi.trip.domain.GeoPoint;
 import com.raahi.trip.domain.Trip;
 import com.raahi.trip.domain.TripStatus;
+import com.raahi.trip.domain.exception.IdempotencyKeyConflictException;
 import com.raahi.trip.domain.exception.InvalidTripRequestException;
 import com.raahi.trip.domain.exception.InvalidTripStateException;
 import com.raahi.trip.domain.exception.TripNotFoundException;
+import com.raahi.trip.service.TripCreationResult;
 import com.raahi.trip.service.TripService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -20,6 +22,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.test.web.servlet.MockMvc;
 
 import java.math.BigDecimal;
@@ -98,12 +101,14 @@ class TripControllerTest {
     @Test
     @DisplayName("POST /api/v1/trips returns 201, a Location header and the created trip")
     void createReturns201WithLocation() throws Exception {
-        given(tripService.createTrip(eq(RIDER_ID), any(GeoPoint.class), any(GeoPoint.class))).willReturn(trip);
+        given(tripService.createTrip(eq(RIDER_ID), any(GeoPoint.class), any(GeoPoint.class), isNull()))
+                .willReturn(TripCreationResult.created(trip));
 
         mockMvc.perform(post("/api/v1/trips")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(validBody()))
                 .andExpect(status().isCreated())
+                .andExpect(header().doesNotExist(TripController.REPLAYED_HEADER))
                 .andExpect(header().string(HttpHeaders.LOCATION, containsString("/api/v1/trips/" + trip.getId())))
                 .andExpect(jsonPath("$.id").value(trip.getId().toString()))
                 .andExpect(jsonPath("$.riderId").value(RIDER_ID.toString()))
@@ -122,7 +127,8 @@ class TripControllerTest {
     @Test
     @DisplayName("POST /api/v1/trips maps the body onto domain coordinates")
     void createMapsRequestBodyToDomain() throws Exception {
-        given(tripService.createTrip(eq(RIDER_ID), any(GeoPoint.class), any(GeoPoint.class))).willReturn(trip);
+        given(tripService.createTrip(eq(RIDER_ID), any(GeoPoint.class), any(GeoPoint.class), isNull()))
+                .willReturn(TripCreationResult.created(trip));
 
         mockMvc.perform(post("/api/v1/trips")
                         .contentType(MediaType.APPLICATION_JSON)
@@ -131,7 +137,7 @@ class TripControllerTest {
 
         ArgumentCaptor<GeoPoint> pickup = ArgumentCaptor.forClass(GeoPoint.class);
         ArgumentCaptor<GeoPoint> dropoff = ArgumentCaptor.forClass(GeoPoint.class);
-        verify(tripService).createTrip(eq(RIDER_ID), pickup.capture(), dropoff.capture());
+        verify(tripService).createTrip(eq(RIDER_ID), pickup.capture(), dropoff.capture(), isNull());
 
         assertThat(pickup.getValue().getLatitude()).isEqualByComparingTo("25.080000");
         assertThat(pickup.getValue().getLongitude()).isEqualByComparingTo("55.140000");
@@ -207,7 +213,7 @@ class TripControllerTest {
     @Test
     @DisplayName("POST /api/v1/trips surfaces a same-point rejection as 400")
     void createRejectsIdenticalEndpoints() throws Exception {
-        given(tripService.createTrip(eq(RIDER_ID), any(GeoPoint.class), any(GeoPoint.class)))
+        given(tripService.createTrip(eq(RIDER_ID), any(GeoPoint.class), any(GeoPoint.class), isNull()))
                 .willThrow(new InvalidTripRequestException("Pickup and dropoff locations must be different"));
 
         mockMvc.perform(post("/api/v1/trips")
@@ -306,5 +312,93 @@ class TripControllerTest {
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("INVALID_TRIP_STATE"))
                 .andExpect(jsonPath("$.message").value(containsString("COMPLETED")));
+    }
+
+    // ---------------------------------------------------------------------
+    // Idempotent creation
+    // ---------------------------------------------------------------------
+
+    @Test
+    @DisplayName("a repeated Idempotency-Key replays the original trip and says so")
+    void createReplaysTripForRepeatedKey() throws Exception {
+        given(tripService.createTrip(eq(RIDER_ID), any(GeoPoint.class), any(GeoPoint.class), eq("key-1")))
+                .willReturn(TripCreationResult.replayed(trip));
+
+        mockMvc.perform(post("/api/v1/trips")
+                        .header("Idempotency-Key", "key-1")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(validBody()))
+                .andExpect(status().isCreated())
+                .andExpect(header().string(TripController.REPLAYED_HEADER, "true"))
+                .andExpect(jsonPath("$.id").value(trip.getId().toString()))
+                .andExpect(header().string(HttpHeaders.LOCATION, containsString(trip.getId().toString())));
+    }
+
+    @Test
+    @DisplayName("the Idempotency-Key header is forwarded to the service")
+    void createForwardsIdempotencyKey() throws Exception {
+        given(tripService.createTrip(eq(RIDER_ID), any(GeoPoint.class), any(GeoPoint.class), eq("key-42")))
+                .willReturn(TripCreationResult.created(trip));
+
+        mockMvc.perform(post("/api/v1/trips")
+                        .header("Idempotency-Key", "key-42")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(validBody()))
+                .andExpect(status().isCreated())
+                .andExpect(header().doesNotExist(TripController.REPLAYED_HEADER));
+
+        verify(tripService).createTrip(eq(RIDER_ID), any(GeoPoint.class), any(GeoPoint.class), eq("key-42"));
+    }
+
+    @Test
+    @DisplayName("an over-long Idempotency-Key is rejected before the service runs")
+    void createRejectsOverlongIdempotencyKey() throws Exception {
+        StringBuilder key = new StringBuilder();
+        for (int i = 0; i < 256; i++) {
+            key.append('k');
+        }
+
+        mockMvc.perform(post("/api/v1/trips")
+                        .header("Idempotency-Key", key.toString())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(validBody()))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
+
+        verifyNoInteractions(tripService);
+    }
+
+    @Test
+    @DisplayName("a key reused with a different payload surfaces as 409 IDEMPOTENCY_KEY_CONFLICT")
+    void createReturns409ForIdempotencyConflict() throws Exception {
+        given(tripService.createTrip(eq(RIDER_ID), any(GeoPoint.class), any(GeoPoint.class), eq("key-1")))
+                .willThrow(new IdempotencyKeyConflictException("key-1"));
+
+        mockMvc.perform(post("/api/v1/trips")
+                        .header("Idempotency-Key", "key-1")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(validBody()))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("IDEMPOTENCY_KEY_CONFLICT"))
+                .andExpect(jsonPath("$.status").value(409))
+                .andExpect(jsonPath("$.message").value(containsString("key-1")));
+    }
+
+    // ---------------------------------------------------------------------
+    // Concurrency
+    // ---------------------------------------------------------------------
+
+    @Test
+    @DisplayName("a cancelled-then-modified trip reports 409 CONCURRENT_MODIFICATION, not 500")
+    void concurrentModificationReturns409() throws Exception {
+        given(tripService.cancelTrip(eq(trip.getId()), isNull()))
+                .willThrow(new ObjectOptimisticLockingFailureException(Trip.class, trip.getId()));
+
+        mockMvc.perform(post("/api/v1/trips/{id}/cancel", trip.getId()))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("CONCURRENT_MODIFICATION"))
+                .andExpect(jsonPath("$.status").value(409))
+                .andExpect(jsonPath("$.error").value("Conflict"))
+                .andExpect(jsonPath("$.path").value("/api/v1/trips/" + trip.getId() + "/cancel"));
     }
 }

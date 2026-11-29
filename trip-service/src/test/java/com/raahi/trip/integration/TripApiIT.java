@@ -52,6 +52,9 @@ class TripApiIT {
 
     @BeforeEach
     void cleanDatabase() {
+        // Child first: idempotency_keys has a foreign key to trips, and another
+        // IT may have left rows behind.
+        jdbcTemplate.update("DELETE FROM idempotency_keys");
         tripRepository.deleteAll();
     }
 

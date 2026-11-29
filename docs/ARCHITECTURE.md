@@ -210,8 +210,9 @@ amount    = max(minimum-fare,
 
 ## 6. Data model
 
-Flyway migration `V1__create_trips_table.sql` (single migration, `ddl-auto:
-validate` means Hibernate refuses to start if entity and schema disagree).
+Flyway migrations `V1__create_trips_table.sql` and
+`V2__create_idempotency_keys_table.sql` (`ddl-auto: validate` means Hibernate
+refuses to start if entity and schema disagree).
 
 | Column | Type | Notes |
 |---|---|---|
@@ -242,13 +243,47 @@ and schema validation compares JDBC type codes strictly. Two tests defend this:
 database's own `now()`, and the suites force the JVM to `Asia/Karachi`
 (`-Duser.timezone`), so a local-zone leak fails instead of silently passing.
 
+### Idempotency ledger (`idempotency_keys`, V2)
+
+| Column | Type | Notes |
+|---|---|---|
+| idempotency_key | VARCHAR(255) PK | the client key; the PK *is* the serialisation point |
+| rider_id | UUID | who asked (also hashed into the fingerprint) |
+| request_fingerprint | VARCHAR(64) | SHA-256 of riderId + normalised coordinates |
+| trip_id | UUID FK → trips(id) | written in the same transaction that inserts the trip |
+| created_at | TIMESTAMP | UTC; indexed for a future retention job |
+
+Why the guarantee holds:
+
+```
+BEGIN
+  INSERT INTO idempotency_keys ... ON CONFLICT (idempotency_key) DO NOTHING   -- 1 or 0 rows
+  0 rows -> SELECT the winner's row (it committed, otherwise our insert would have won)
+            same fingerprint -> return that trip   |  different -> 409
+  1 row  -> validate, price, INSERT trip, UPDATE idempotency_keys SET trip_id
+COMMIT
+```
+
+* The unique primary key serialises concurrent duplicates: the loser's INSERT
+  **blocks** until the winner commits or rolls back, then reports 0 rows and can
+  read the committed row. A plain duplicate-key error would instead abort the
+  loser's transaction (PostgreSQL 25P02) with nothing to read, which is why
+  `ON CONFLICT DO NOTHING` is used rather than catching an exception.
+* Reservation, trip insert and key completion share one transaction, so the
+  intermediate "key without trip" state is never visible and a crash cannot
+  leave a key that blocks retries forever.
+* Because the ledger is a table, not a cache, the guarantee survives restarts
+  and holds across instances.
+* `pickup == dropoff` is rejected before the reservation, so an invalid request
+  never consumes a key.
+
 ---
 
 ## 7. API contract
 
 | Method | Path | Success | Errors |
 |---|---|---|---|
-| POST | `/api/v1/trips` | 201 + `Location` | 400 validation/payload/semantics |
+| POST | `/api/v1/trips` | 201 + `Location` (+ `X-Idempotency-Replayed` on replay) | 400 validation/payload/semantics, 409 idempotency-key conflict |
 | GET | `/api/v1/trips/{id}` | 200 | 400 malformed id, 404 unknown |
 | POST | `/api/v1/trips/{id}/cancel` | 200 | 400 validation, 404 unknown, 409 illegal transition |
 
@@ -304,6 +339,8 @@ No credential appears in source control; `.env` is gitignored and
 | Service (`TripService`) | unit + Mockito | `mvn test` | no |
 | Web (`TripController`) | `@WebMvcTest` slice | `mvn test` | no |
 | API (`TripApiIT`) | `@SpringBootTest` + real HTTP + real PostgreSQL | `mvn verify` (failsafe) | yes |
+| Idempotency (`TripIdempotencyIT`) | real HTTP, concurrent threads, real PostgreSQL | `mvn verify` | yes |
+| Concurrency (`TripConcurrencyIT`) | held row lock + `pg_locks` polling, real HTTP | `mvn verify` | yes |
 
 Why the split: `mvn test` stays fast enough to run on every edit, while the
 integration suite exercises the parts a mock cannot — Flyway migrations against
