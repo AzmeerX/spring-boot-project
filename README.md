@@ -30,19 +30,21 @@ hosting, no paid APIs, no external databases.
 
 ## What is implemented
 
-| Capability | Endpoint | Notes |
+| Service | Endpoints | Notes |
 |---|---|---|
-| Request a ride | `POST /api/v1/trips` | validates input, computes Haversine distance, prices the trip |
-| Read a trip | `GET /api/v1/trips/{id}` | returns the current state and the legal next states |
-| Cancel a trip | `POST /api/v1/trips/{id}/cancel` | optional reason, enforces the lifecycle |
+| Trip (8080) | `POST/GET /api/v1/trips`, `POST /api/v1/trips/{id}/cancel` | fare estimate, lifecycle, idempotent creation |
+| Dispatch (8081) | `/api/v1/drivers`, `/api/v1/drivers/nearby`, `/internal/v1/dispatch/assignments…` | geohash index, atomic reservation, revision guard |
+| Payment (8082) | `/api/v1/payments` (+ authorize/capture/void/refund/ledger) | lifecycle, PG idempotency, double-entry ledger |
 
 Infrastructure running locally:
 
-* **PostgreSQL 16** — system of record, persistent volume, `pg_isready` health check.
-* **DynamoDB Local** — hot/geo store for driver locations (milestone 2), on-disk persistence.
+* **PostgreSQL 16** — system of record for Trip (`public` schema) and Payment
+  (`payment` schema), persistent volume, `pg_isready` health check.
+* **DynamoDB Local** — hot/geo store for driver locations and assignments, on-disk persistence.
 * **ElasticMQ** — SQS-compatible queue with `trip-events`, `dispatch-commands`,
-  `payment-commands` and a DLQ per queue (milestone 2+).
-* **Trip Service** — Java 8 / Spring Boot 2.7.18, built and run by Maven inside Docker.
+  `payment-commands` and a DLQ per queue (wired in milestone 4).
+* **Trip, Dispatch and Payment services** — Java 8 / Spring Boot 2.7.18, built and
+  run by Maven inside Docker.
 
 ---
 
@@ -452,6 +454,106 @@ the geohash index design and the transaction diagram are in
 
 ---
 
+## Payment Service (Milestone 3)
+
+Independent service on port 8082, owning the `payment` schema of the same
+PostgreSQL container. It never reads the Trip or Dispatch tables: `tripId`,
+`riderId` and `driverId` are opaque references. Provider calls are simulated
+locally; no card data, no network, no real money.
+
+Design rationale: [`docs/PAYMENT_DESIGN.md`](docs/PAYMENT_DESIGN.md).
+
+### Payment API (`/api/v1/payments`)
+
+Every mutating request requires an `Idempotency-Key` header. Replays return the
+original status and body with `Idempotency-Replayed: true`.
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/v1/payments` | create a payment for a trip (201, Location) |
+| POST | `/api/v1/payments/{id}/authorize` | authorize with a provider token |
+| POST | `/api/v1/payments/{id}/capture` | capture the full authorized amount |
+| POST | `/api/v1/payments/{id}/void` | release an authorization |
+| POST | `/api/v1/payments/{id}/refund` | partial or full refund with reason |
+| GET | `/api/v1/payments/{id}` | current state and allowed next statuses |
+| GET | `/api/v1/payments/{id}/ledger` | every journal with its entries and totals |
+
+```bash
+# create (1000.00 AED for a trip)
+curl -i -X POST http://localhost:8082/api/v1/payments \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: create-1' \
+  -d '{"tripId":"0b9e...","riderId":"3f0c...","driverId":"9a7b...",
+       "amount":1000.00,"currency":"AED"}'
+
+# authorize (token only — never a card number)
+curl -i -X POST http://localhost:8082/api/v1/payments/$PAYMENT_ID/authorize \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: auth-1' \
+  -d '{"paymentMethodToken":"tok_ok"}'
+
+# capture, then partially refund 250.00
+curl -i -X POST http://localhost:8082/api/v1/payments/$PAYMENT_ID/capture \
+  -H 'Idempotency-Key: capture-1'
+curl -i -X POST http://localhost:8082/api/v1/payments/$PAYMENT_ID/refund \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: refund-1' \
+  -d '{"amount":250.00,"reason":"rider complaint"}'
+```
+
+Deterministic provider tokens for the local fake gateway:
+
+| Token | Outcome |
+|---|---|
+| `tok_ok` | authorization approved |
+| `tok_declined` | 402 `PAYMENT_DECLINED`, payment `FAILED` |
+| `tok_timeout` | 502, payment unchanged, retry is safe |
+| `tok_timeout_then_ok` | first call times out, retry (new key) is approved |
+| `tok_capture_fails` | authorization approved, capture fails (402, `FAILED`) |
+
+### Payment lifecycle
+
+```
+CREATED ──authorize──► AUTHORIZED ──capture──► CAPTURED ──refund──► PARTIALLY_REFUNDED
+   │                        │                     │                        │
+   └──decline──► FAILED     └──void──► VOIDED     └──refund (full)──► REFUNDED ◄┘
+```
+
+Illegal moves are `409 INVALID_PAYMENT_STATE`. A payment cannot be captured
+twice, a voided authorization cannot be captured, and a fully refunded payment
+cannot be refunded again.
+
+### Ledger
+
+Capture of 1,000.00 AED at 15% commission posts one balanced journal:
+
+```
+DEBIT  PROCESSOR_CLEARING           1000.00
+CREDIT DRIVER_PAYABLE                850.00
+CREDIT PLATFORM_COMMISSION_REVENUE   150.00
+```
+
+A refund posts a new, reversing journal (never an edit). Commission is reversed
+against the cumulative refunded amount, so a sequence of partial refunds that
+ends at the full amount reverses the capture to the cent, rounding residual
+included. `ledger_entries` and `ledger_journals` reject UPDATE and DELETE with a
+database trigger, and a deferred constraint trigger rejects any unbalanced
+journal at commit.
+
+### Payment error codes
+
+| Code | Status | Meaning |
+|---|---|---|
+| `PAYMENT_NOT_FOUND` | 404 | unknown payment id |
+| `INVALID_PAYMENT_STATE` | 409 | the lifecycle forbids this operation |
+| `REFUND_EXCEEDS_CAPTURED` | 409 | more than the remaining refundable amount |
+| `DUPLICATE_PAYMENT_FOR_TRIP` | 409 | one payment per trip |
+| `IDEMPOTENCY_KEY_CONFLICT` | 409 | same key, different payload |
+| `CONCURRENT_OPERATION` | 409 | the same key is still being completed |
+| `MISSING_IDEMPOTENCY_KEY` | 400 | header absent |
+| `PAYMENT_DECLINED` | 402 | provider declined the authorization |
+| `CAPTURE_FAILED` | 402 | provider failed the capture |
+| `PAYMENT_GATEWAY_UNAVAILABLE` | 502 | timeout/unknown outcome; state unchanged |
+
+---
+
 ## Running the tests
 
 ```bash
@@ -563,6 +665,45 @@ the transition submitted), and asserts the persisted revision, coordinates,
 concurrent completions, asserting mutual exclusion and exactly one revision
 increment.
 
+### Payment Service suite
+
+```bash
+# Unit tests only: no database needed.
+docker run --rm \
+  -v "$PWD/payment-service:/workspace" -w /workspace \
+  -v raahi_maven-repository:/root/.m2 \
+  maven:3.9.9-eclipse-temurin-8 mvn -B test
+
+# Unit + integration tests, against the real PostgreSQL test database.
+docker compose --profile test run --rm payment-tests
+```
+
+```
+docker compose --profile test run --rm payment-tests      -> BUILD SUCCESS
+
+com.raahi.payment.domain.PaymentStatusTest              5 tests   0 failures
+com.raahi.payment.domain.PaymentTest                    8 tests   0 failures
+com.raahi.payment.gateway.LocalFakePaymentGatewayTest   6 tests   0 failures
+com.raahi.payment.service.CommissionCalculatorTest      4 tests   0 failures
+com.raahi.payment.service.RefundSplitCalculatorTest     4 tests   0 failures
+com.raahi.payment.service.RequestFingerprintTest        4 tests   0 failures
+                                                    ---------
+                                                      31 tests   0 failures / 0 errors / 0 skipped   (surefire)
+
+com.raahi.payment.integration.PaymentLifecycleIT       13 tests   0 failures / 0 errors / 0 skipped
+com.raahi.payment.integration.LedgerIT                  8 tests   0 failures / 0 errors / 0 skipped
+com.raahi.payment.integration.PaymentConcurrencyIT      6 tests   0 failures / 0 errors / 0 skipped
+                                                    ---------
+                                                      27 tests   0 failures / 0 errors / 0 skipped   (failsafe)
+```
+
+The integration tests use the real service over HTTP and a real PostgreSQL 16
+schema created by Flyway: ledger rows and journal totals are asserted with SQL,
+not through the API. `LedgerIT` also proves the immutability trigger by trying
+to UPDATE and DELETE a posting. `PaymentConcurrencyIT` releases duplicate
+captures, over-reaching refunds and duplicate creates from a latch and asserts
+the database outcome.
+
 ---
 
 ## Configuration
@@ -582,7 +723,12 @@ increment.
 | `FARE_MINIMUM_FARE` | `3.50` | fare floor |
 | `FARE_CURRENCY` | `AED` | ISO 4217 code |
 | `ETA_AVERAGE_SPEED_KMH` | `25` | distance → duration |
-| `RAAHI_SQS_ENDPOINT` / `RAAHI_DYNAMODB_ENDPOINT` | container URLs | wired for milestone 2/3, unused today |
+| `DISPATCH_SERVICE_PORT` | `8081` | host port for the dispatch API |
+| `DISPATCH_DEFAULT_RADIUS_KM` / `DISPATCH_MAX_RADIUS_KM` | `5` / `10` | nearby-search radius |
+| `PAYMENT_SERVICE_PORT` | `8082` | host port for the payment API |
+| `PAYMENT_DB_SCHEMA` | `payment` | schema owned by the Payment Service |
+| `PAYMENT_COMMISSION_RATE` | `0.15` | platform commission fraction |
+| `RAAHI_SQS_ENDPOINT` / `RAAHI_DYNAMODB_ENDPOINT` | container URLs | DynamoDB used by Dispatch; SQS wired for milestone 4 |
 
 Spring Boot's own overrides work too, e.g. `SPRING_DATASOURCE_URL`,
 `SPRING_PROFILES_ACTIVE`.
@@ -594,19 +740,21 @@ Spring Boot's own overrides work too, e.g. `SPRING_DATASOURCE_URL`,
 ```
 .
 ├── docker-compose.yml            # postgres, dynamodb, elasticmq, trip-service,
-│                                 # dispatch-service, trip-tests, dispatch-tests
+│                                 # dispatch-service, payment-service + 3 test runners
 ├── .env.example                  # every configurable value, documented
 ├── README.md / AGENTS.md
 ├── docs/
 │   ├── ARCHITECTURE.md           # design decisions and rationale
+│   ├── PAYMENT_DESIGN.md         # payment lifecycle, ledger, idempotency
 │   └── ROADMAP.md                # milestones 3–4
 ├── docker/
 │   ├── postgres/init/            # creates raahi_test on first boot
 │   └── elasticmq/elasticmq.conf  # queues + DLQs
 ├── postman/
 │   ├── Raahi-Trip-Service.postman_collection.json
-│   └── Raahi-Dispatch-Service.postman_collection.json
-├── scripts/smoke-test.sh         # Trip Service + Dispatch Service
+│   ├── Raahi-Dispatch-Service.postman_collection.json
+│   └── Raahi-Payment-Service.postman_collection.json
+├── scripts/smoke-test.sh         # Trip + Dispatch + Payment
 ├── dispatch-service/
 │   ├── Dockerfile                # multi-stage: Maven build → Java 8 JRE runtime
 │   ├── pom.xml
@@ -614,6 +762,14 @@ Spring Boot's own overrides work too, e.g. `SPRING_DATASOURCE_URL`,
 │       ├── main/java/com/raahi/dispatch/{api,config,domain,repository,service}
 │       ├── main/resources/application.yml
 │       └── test/java/com/raahi/dispatch/{domain,service,api,integration}
+├── payment-service/
+│   ├── Dockerfile                # multi-stage, non-root, port 8082
+│   ├── pom.xml
+│   └── src
+│       ├── main/java/com/raahi/payment/{api,config,domain,exception,gateway,repository,service}
+│       ├── main/resources/application.yml
+│       ├── main/resources/db/migration/V1__create_payment_schema.sql
+│       └── test/java/com/raahi/payment/{domain,gateway,service,integration}
 └── trip-service/
     ├── Dockerfile                # multi-stage: Maven build → Java 8 JRE runtime
     ├── pom.xml
@@ -668,16 +824,19 @@ Spring Boot's own overrides work too, e.g. `SPRING_DATASOURCE_URL`,
 
 ## Known limitations
 
-* **No authentication/authorisation.** `riderId` is taken from the request body;
-  milestone 4 replaces it with a JWT subject. Until then an idempotency key is
-  trusted as much as the rider id is.
-* **No driver assignment, no events published yet** — those are milestone 2;
-  the queues and DynamoDB are running but unused by the application.
+* **No authentication/authorisation.** `riderId` is taken from the request body
+  and the payment API is open; milestone 4 replaces that with a JWT subject.
+* **No cross-service wiring yet.** Trip does not call Dispatch or Payment, and
+  no events are published; the queues and DynamoDB are running and unused by the
+  Trip Service. That is milestone 4.
 * **Fare is an estimate only**: straight-line distance, no traffic, surge,
   tolls, waiting charges or cancellation fees.
-* **No pagination/list endpoints** (`GET /api/v1/riders/{id}/trips` is
-  deliberately deferred to milestone 2, where rider history belongs).
-* **Single currency per deployment**, configured globally rather than per market.
+* **No pagination/list endpoints** (rider history is deferred to milestone 4).
+* **Single currency per payment**, configured per request rather than per market.
+* **The payment provider is a local fake.** No real PSP, no webhooks, no
+  settlement reconciliation.
+* **Interrupted refunds are recovered by retrying the same idempotency key**;
+  there is no background sweeper for abandoned keys.
 * **Flyway logs an upgrade warning on PostgreSQL 16.** Flyway 9.22.3 is the last
   line that runs on Java 8 and it officially supports PostgreSQL 15. Against 16
   it warns (`Flyway upgrade recommended: PostgreSQL 16 is newer...`) and applies
@@ -697,10 +856,9 @@ Spring Boot's own overrides work too, e.g. `SPRING_DATASOURCE_URL`,
 
 ## Next milestone
 
-**Milestone 2 — Dispatch Service**: driver availability, live locations in
-DynamoDB, geohash-based matching, and the first real event flow
-(`trip.requested` → `dispatch-commands` → `trip.driver-assigned`), which will
-drive the existing state machine through `MATCHING` → `DRIVER_ASSIGNED`.
+**Milestone 4 — production hardening**: authentication on the payment and
+dispatch APIs, Trip → Dispatch → Payment wiring over SQS (outbox), provider
+webhooks, settlement reconciliation, and observability (metrics, traces,
+structured logs) across all three services.
 
-See `docs/ROADMAP.md` for the full plan, including the transactional outbox and
-the concurrency test that stops one driver being assigned to two riders.
+See `docs/ROADMAP.md` for the full plan.

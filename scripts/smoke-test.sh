@@ -256,5 +256,68 @@ else
     -H 'Content-Type: application/json' -d '{"status":"OFFLINE"}'
 fi
 
+# ---------------------------------------------------------------------------
+if [ "${SKIP_PAYMENT:-0}" != "1" ]; then
+  echo
+  echo "19) Payment Service (port 8082)"
+  payment_url="${PAYMENT_URL:-http://localhost:8082}"
+  pay_health="$(curl -fsS "${payment_url}/actuator/health")"
+  show "GET ${payment_url}/actuator/health" "$pay_health"
+  echo "$pay_health" | grep -q '"status":"UP"' && pass "payment health is UP" || fail "payment health is not UP"
+
+  P_TRIP="$(uuid)"
+  pay_headers="$(mktemp)"
+  created_pay="$(curl -sS -D "$pay_headers" -X POST "${payment_url}/api/v1/payments" \
+    -H 'Content-Type: application/json' \
+    -H "Idempotency-Key: smoke-${P_TRIP}-create" \
+    -d "{
+          \"tripId\": \"${P_TRIP}\",
+          \"riderId\": \"3f0c8f4e-24b0-4a4e-9f2a-4b1c9d7e5a11\",
+          \"driverId\": \"9a7b6c5d-4e3f-4210-8a9b-0c1d2e3f4a5b\",
+          \"amount\": 1000.00,
+          \"currency\": \"AED\"
+        }")"
+  show "POST /api/v1/payments" "$created_pay"
+  grep -qi '^HTTP/.* 201' "$pay_headers" && pass "201 Created" || fail "expected 201"
+  PAYMENT_ID="$(printf '%s' "$created_pay" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')"
+  [ -n "$PAYMENT_ID" ] && pass "payment id ${PAYMENT_ID}" || fail "no payment id in response"
+
+  authorized_pay="$(curl -fsS -X POST "${payment_url}/api/v1/payments/${PAYMENT_ID}/authorize" \
+    -H 'Content-Type: application/json' -H "Idempotency-Key: smoke-${P_TRIP}-authorize" \
+    -d '{"paymentMethodToken":"tok_ok"}')"
+  show "POST .../authorize" "$authorized_pay"
+  echo "$authorized_pay" | grep -q '"status":"AUTHORIZED"' && pass "status is AUTHORIZED" || fail "not authorized"
+
+  captured_pay="$(curl -fsS -X POST "${payment_url}/api/v1/payments/${PAYMENT_ID}/capture" \
+    -H "Idempotency-Key: smoke-${P_TRIP}-capture")"
+  show "POST .../capture" "$captured_pay"
+  echo "$captured_pay" | grep -q '"status":"CAPTURED"' && pass "status is CAPTURED" || fail "not captured"
+
+  refunded_pay="$(curl -fsS -X POST "${payment_url}/api/v1/payments/${PAYMENT_ID}/refund" \
+    -H 'Content-Type: application/json' -H "Idempotency-Key: smoke-${P_TRIP}-refund" \
+    -d '{"amount":250.00,"reason":"smoke test"}')"
+  show "POST .../refund" "$refunded_pay"
+  echo "$refunded_pay" | grep -q '"commissionShare":37.50' && pass "commission share is 37.50" || fail "unexpected commission split"
+  echo "$refunded_pay" | grep -q '"driverShare":212.50' && pass "driver share is 212.50" || fail "unexpected driver split"
+
+  ledger="$(curl -fsS "${payment_url}/api/v1/payments/${PAYMENT_ID}/ledger")"
+  show "GET .../ledger" "$ledger"
+  echo "$ledger" | grep -q '"balanced":true' && pass "ledger is balanced" || fail "ledger is not balanced"
+
+  replayed_pay="$(curl -sS -D "$pay_headers" -o /dev/null -w '%{http_code}' -X POST "${payment_url}/api/v1/payments" \
+    -H 'Content-Type: application/json' -H "Idempotency-Key: smoke-${P_TRIP}-create" \
+    -d "{
+          \"tripId\": \"${P_TRIP}\",
+          \"riderId\": \"3f0c8f4e-24b0-4a4e-9f2a-4b1c9d7e5a11\",
+          \"driverId\": \"9a7b6c5d-4e3f-4210-8a9b-0c1d2e3f4a5b\",
+          \"amount\": 1000.00,
+          \"currency\": \"AED\"
+        }")"
+  show "POST /api/v1/payments (same Idempotency-Key)" "HTTP ${replayed_pay}"
+  [ "$replayed_pay" = "201" ] && pass "replayed without creating a second payment" || fail "expected 201 replay, got ${replayed_pay}"
+  grep -qi '^Idempotency-Replayed: true' "$pay_headers" && pass "Idempotency-Replayed header present" || fail "replay header missing"
+  rm -f "$pay_headers"
+fi
+
 rm -f "$headers"
 printf '\nAll smoke checks passed.\n'

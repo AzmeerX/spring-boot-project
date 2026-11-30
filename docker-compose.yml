@@ -244,6 +244,68 @@ services:
     networks:
       - raahi
 
+  # -------------------------------------------------------------------------
+  # Payment Service — payments, provider abstraction and the double-entry
+  # ledger. Owns the `payment` schema inside the same PostgreSQL 16 container
+  # (never reads the Trip Service's tables).
+  # -------------------------------------------------------------------------
+  payment-service:
+    build:
+      context: ./payment-service
+      dockerfile: Dockerfile
+    image: raahi/payment-service:1.0.0
+    container_name: raahi-payment-service
+    ports:
+      - "${PAYMENT_SERVICE_PORT:-8082}:8082"
+    environment:
+      # currentSchema keeps every table in the payment schema, so two services
+      # can share one database without sharing a namespace.
+      SPRING_DATASOURCE_URL: "jdbc:postgresql://postgres:5432/${POSTGRES_DB:-raahi}?currentSchema=payment"
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-raahi}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-raahi_local_password}
+      PAYMENT_DB_SCHEMA: ${PAYMENT_DB_SCHEMA:-payment}
+      PAYMENT_DB_POOL_MAX_SIZE: ${PAYMENT_DB_POOL_MAX_SIZE:-10}
+      PAYMENT_COMMISSION_RATE: ${PAYMENT_COMMISSION_RATE:-0.15}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8082/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+    restart: unless-stopped
+    networks:
+      - raahi
+
+  # -------------------------------------------------------------------------
+  # Payment test runner — `docker compose --profile test run --rm payment-tests`
+  #
+  # `mvn verify` against the real PostgreSQL test database. Flyway creates the
+  # payment schema on first run; the trip suite keeps the public schema, so the
+  # two can share raahi_test without touching each other's tables.
+  # -------------------------------------------------------------------------
+  payment-tests:
+    image: maven:3.9.9-eclipse-temurin-8
+    profiles: ["test"]
+    working_dir: /workspace
+    volumes:
+      - ./payment-service:/workspace
+      - maven-repository:/root/.m2
+    environment:
+      SPRING_DATASOURCE_URL: "jdbc:postgresql://postgres:5432/${POSTGRES_TEST_DB:-raahi_test}?currentSchema=payment"
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-raahi}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-raahi_local_password}
+      PAYMENT_DB_SCHEMA: payment
+      PAYMENT_COMMISSION_RATE: 0.15
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["mvn", "-B", "verify"]
+    networks:
+      - raahi
+
 volumes:
   postgres-data:
   dynamodb-data:

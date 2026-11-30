@@ -635,3 +635,54 @@ The unit tests assert the guard itself (the write carries the revision that was
 read; a conflict is re-planned and eventually reported), and the integration
 tests exercise it end to end: `DriverApiIT.outOfOrderLocationIsIgnored` and the
 concurrency suite run real conditional writes against DynamoDB Local.
+
+---
+
+## 12. Payment Service
+
+`docs/PAYMENT_DESIGN.md` is the full treatment. The decisions that matter at
+the architecture level:
+
+**Own schema, shared container.** The service uses the `payment` schema of the
+same PostgreSQL 16 instance (`currentSchema=payment` in the JDBC URL, Flyway
+`default-schema: payment`, Hibernate `default_schema`). No cross-schema read or
+write: `trip_id` is an opaque reference, deliberately not a foreign key, so the
+Trip Service's storage could move without touching this one.
+
+**Money is never a float and never an aggregate-only number.** `NUMERIC(12,2)`
+in the database and `BigDecimal` in Java, rounded once with HALF_UP at the
+boundary. The ledger, not the payment row, is the record of what moved: a
+payment's `refunded_amount` is a balance for the API, while every cent that
+moved exists as an entry.
+
+**The ledger is the audit trail.** Journals and entries are append-only
+(`BEFORE UPDATE OR DELETE` triggers). A refund is a new, reversing journal.
+Balance is enforced three times: by construction in `LedgerJournal.balanced`,
+by a CHECK on the journal's stored totals, and by a deferred constraint trigger
+that recomputes the entry sums at COMMIT. One operation can post at most one
+journal (`UNIQUE (operation, operation_reference)`).
+
+**Provider calls sit outside database transactions.** Authorize, capture and
+void call the provider first, then commit a short, row-locked transaction. The
+provider reference is derived deterministically from the payment and operation,
+so a retry after "provider succeeded, application died" reaches the provider as
+the same operation. Refunds reserve the amount in a first short transaction,
+call the provider, then post the ledger in a second one; an interrupted refund
+is resumed by the same idempotency key.
+
+**Idempotency is a table, not a cache.** `payment_operations` stores the exact
+response per key; the unique index serialises concurrent duplicates, and the
+record commits with the financial write. Losing that atomicity would allow a
+key without its effect (or the reverse).
+
+**Lock ordering matters.** The row lock on `payments` is taken *before* the
+idempotency insert. The insert carries a foreign key to that row, so it takes a
+`KEY SHARE` lock; taking `FOR UPDATE` afterwards deadlocks against a concurrent
+request doing the same in the opposite order. This was found by the concurrency
+suite, not by review.
+
+**Lifecycle and HTTP.** `PaymentStatus.allowedNext()` is the only transition
+table; the service and the controller contain no `if` on status. Illegal moves
+are 409; a provider decline is 402 with a committed `FAILED` state; an unknown
+provider outcome is 502 with the state untouched, because guessing would be
+worse than asking the client to retry.

@@ -1,0 +1,237 @@
+{
+  "info": {
+    "name": "Raahi — Payment Service (Milestone 3)",
+    "description": "Payment lifecycle, provider simulation and double-entry ledger (port 8082).\n\nEvery mutating request needs an Idempotency-Key header. The keys below are fixed so the collection is deterministic: running it twice against the same database replays the stored responses (expect Idempotency-Replayed: true) instead of charging twice.\n\nOrder: create -> authorize -> capture -> refund (partial) -> get -> ledger.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:8082",
+      "type": "string"
+    },
+    {
+      "key": "tripId",
+      "value": "5d2c1b0a-9e8f-4a7b-8c6d-5e4f3a2b1c0d",
+      "type": "string"
+    },
+    {
+      "key": "paymentId",
+      "value": "",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "Health",
+      "item": [
+        {
+          "name": "Actuator health",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/actuator/health",
+              "host": ["{{baseUrl}}"],
+              "path": ["actuator", "health"]
+            },
+            "description": "Reports DOWN when PostgreSQL or the payment schema is unreachable."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Payment lifecycle",
+      "item": [
+        {
+          "name": "Create payment",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('201 Created', function () { pm.response.to.have.status(201); });",
+                  "const body = pm.response.json();",
+                  "pm.test('starts CREATED with zero money moved', function () {",
+                  "    pm.expect(body.status).to.eql('CREATED');",
+                  "    pm.expect(body.capturedAmount).to.eql(0);",
+                  "    pm.expect(body.amount).to.eql(1000);",
+                  "});",
+                  "pm.collectionVariables.set('paymentId', body.id);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "postman-create-1" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"tripId\": \"{{tripId}}\",\n  \"riderId\": \"3f0c8f4e-24b0-4a4e-9f2a-4b1c9d7e5a11\",\n  \"driverId\": \"9a7b6c5d-4e3f-4210-8a9b-0c1d2e3f4a5b\",\n  \"amount\": 1000.00,\n  \"currency\": \"AED\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/payments",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "payments"]
+            },
+            "description": "One payment per trip, enforced by a unique constraint. Amount is a decimal, never a float."
+          },
+          "response": []
+        },
+        {
+          "name": "Authorize (success)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', function () { pm.response.to.have.status(200); });",
+                  "pm.test('AUTHORIZED', function () {",
+                  "    pm.expect(pm.response.json().status).to.eql('AUTHORIZED');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "postman-authorize-1" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"paymentMethodToken\": \"tok_ok\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/payments/{{paymentId}}/authorize",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "payments", "{{paymentId}}", "authorize"]
+            },
+            "description": "Only a tokenized identifier is accepted. tok_declined returns 402 and marks the payment FAILED; tok_timeout returns 502 and changes nothing."
+          },
+          "response": []
+        },
+        {
+          "name": "Capture",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', function () { pm.response.to.have.status(200); });",
+                  "pm.test('CAPTURED with the full amount', function () {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.eql('CAPTURED');",
+                  "    pm.expect(body.capturedAmount).to.eql(1000);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Idempotency-Key", "value": "postman-capture-1" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/payments/{{paymentId}}/capture",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "payments", "{{paymentId}}", "capture"]
+            },
+            "description": "Posts the capture journal: debit clearing 1000, credit driver 850, credit revenue 150. A second capture is 409."
+          },
+          "response": []
+        },
+        {
+          "name": "Refund (partial, 250.00)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', function () { pm.response.to.have.status(200); });",
+                  "const body = pm.response.json();",
+                  "pm.test('split proportionally: 37.50 commission, 212.50 driver', function () {",
+                  "    pm.expect(body.commissionShare).to.eql(37.5);",
+                  "    pm.expect(body.driverShare).to.eql(212.5);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" },
+              { "key": "Idempotency-Key", "value": "postman-refund-1" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"amount\": 250.00,\n  \"reason\": \"rider complaint\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/payments/{{paymentId}}/refund",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "payments", "{{paymentId}}", "refund"]
+            },
+            "description": "Reverses the journal proportionally. Over-refunds are 409 REFUND_EXCEEDS_CAPTURED."
+          },
+          "response": []
+        },
+        {
+          "name": "Get payment",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/payments/{{paymentId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "payments", "{{paymentId}}"]
+            },
+            "description": "Current status plus allowedNextStatuses."
+          },
+          "response": []
+        },
+        {
+          "name": "Get ledger",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('balanced', function () {",
+                  "    pm.expect(pm.response.json().balanced).to.eql(true);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/payments/{{paymentId}}/ledger",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "payments", "{{paymentId}}", "ledger"]
+            },
+            "description": "Every journal with its entries, plus debit/credit totals. History is append-only."
+          },
+          "response": []
+        }
+      ]
+    }
+  ]
+}

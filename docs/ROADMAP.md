@@ -64,25 +64,39 @@ persistence beyond the estimate, no authentication, no events published yet.
 
 ---
 
-## Milestone 3 — Payment Service
+## Milestone 3 — Payment Service ✅ DONE
 
 Goal: a completed trip produces an auditable payment.
 
-**Service**
+**Delivered (`payment-service/`, own `payment` schema in the shared PostgreSQL)**
 
-* Payment aggregate: `id`, `tripId`, `riderId`, `amount`, `currency`, `status`
-  (PENDING/AUTHORIZED/CAPTURED/FAILED/REFUNDED), provider reference.
-* Double-entry ledger: every state change writes balanced debit/credit rows;
-  the ledger sums to zero per transaction (property-based test).
-* `POST /api/v1/payments` (idempotent on a client-supplied key),
-  `GET /api/v1/payments/{id}`, `POST /api/v1/payments/{id}/refund`.
-* Mock payment provider adapter with deterministic failure modes (timeout,
-  decline, duplicate) so retry behaviour is testable without a real PSP.
+* Payment aggregate with a strict lifecycle: `CREATED / AUTHORIZED / CAPTURED /
+  PARTIALLY_REFUNDED / REFUNDED / VOIDED / FAILED`, transitions centralised in
+  `PaymentStatus.allowedNext()`; illegal moves are 409.
+* Provider boundary (`PaymentGateway`) with a deterministic in-process fake
+  (`LocalFakePaymentGateway`): approve, decline, capture failure, timeout and
+  "timeout then approved on retry". No network, no card data.
+* Double-entry ledger (`ledger_accounts`, `ledger_journals`, `ledger_entries`):
+  balanced journals, append-only (UPDATE/DELETE rejected by trigger), deferred
+  balance check at commit, one journal per operation.
+* Capture splits the gross into driver payable and platform commission (15% by
+  default, configurable); refunds reverse the split proportionally with
+  cumulative rounding, so a full refund reverses the capture to the cent.
+* Every mutating endpoint requires `Idempotency-Key`, backed by PostgreSQL
+  (`payment_operations`) storing the exact response; concurrent duplicates
+  serialise on the unique index, and replays are marked with a header.
+* Concurrency: `SELECT ... FOR UPDATE` on the payment row before reserving the
+  key (this ordering avoids the FK/`FOR UPDATE` deadlock found by the tests),
+  refund reservations, unique constraints.
+* Tests against real PostgreSQL 16: lifecycle, declines, double capture, void,
+  partial/full/over refunds, ledger balance and immutability, idempotent
+  replay/mismatch, timeout recovery, concurrent capture/refund/create.
 
-**Trip Service changes**
+**Deliberately deferred to milestone 4**
 
-* Publish `trip.completed` with the fare snapshot; Payment consumes it.
-* Nothing in the Trip Service reads the ledger — the boundary stays clean.
+* Trip → Payment wiring (HTTP call or SQS event on `trip.completed`).
+* Authentication on the payment API; provider webhooks; settlement
+  reconciliation; a sweeper for abandoned idempotency keys.
 
 ---
 
