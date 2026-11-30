@@ -22,42 +22,45 @@ persistence beyond the estimate, no authentication, no events published yet.
 
 ---
 
-## Milestone 2 — Dispatch Service
+## Milestone 2 — Dispatch Service ✅ DONE
 
-Goal: a requested trip can actually be matched to a nearby driver.
+**Delivered (independent service, `dispatch-service/`)**
 
-**Service**
+* Driver aggregate in DynamoDB: `OFFLINE / AVAILABLE / RESERVED / ON_TRIP`, vehicle,
+  live position, geohash cell, active trip.
+* `POST /api/v1/drivers`, `GET /api/v1/drivers/{id}`,
+  `PUT /api/v1/drivers/{id}/availability`, `PUT /api/v1/drivers/{id}/location`,
+  `GET /api/v1/drivers/nearby`.
+* Geospatial search: sparse GSI keyed by `AVAILABLE#<geohash5>`, cells derived from
+  the search bounding box (neighbours included), exact Haversine filter, staleness
+  window, deterministic ordering.
+* Assignment: `POST /internal/v1/dispatch/assignments` plus
+  `GET /{tripId}`, `/accept`, `/cancel`, `/complete`.
+* Atomic reservation with `TransactWriteItems` (driver conditional update +
+  assignment conditional put); duplicate-request replay; conflict detection.
+* Concurrency proven against DynamoDB Local: 8 trips racing for one driver, 8
+  duplicate requests for one trip, two drivers/two trips.
+* Tables and the availability index created automatically at startup, idempotently.
+* Verified on this machine: 129 unit tests and 49 integration tests pass
+  (`mvn verify` against DynamoDB Local); `./scripts/smoke-test.sh` covers both
+  services and passes against the running stack.
+* Driver writes carry a revision guard (`RevisionGuard`): every update is
+  conditional on the revision the caller read, including the driver leg of
+  accept / cancel / complete, so concurrent availability, location and dispatch
+  writes cannot overwrite each other with stale state.
+* Location-vs-cancel and location-vs-completion races are covered in both
+  orders against DynamoDB Local (`DriverTransitionRaceIT`), plus lifecycle
+  contention over HTTP (`LifecycleContentionIT`).
 
-* Driver aggregate: `id`, `status` (OFFLINE/AVAILABLE/ON_TRIP), vehicle type,
-  rating.
-* Driver location ingestion: `PUT /api/v1/drivers/{id}/location` (lat, lon,
-  timestamp) written to DynamoDB (partition `driverId`, GSI/TTL for staleness).
-* `POST /api/v1/drivers/{id}/availability` — go online/offline.
-* Matching: candidate search by geohash cell + neighbours, filter by vehicle
-  type and status, score by ETA (Haversine / configurable speed), return the
-  best candidate.
+**Deliberately deferred to milestone 4**
 
-**Trip Service changes**
+* Trip Service ↔ Dispatch wiring. The services are independent today: the Trip
+  Service does not call the internal dispatch API and no SQS events are published
+  (the requirement reserved SQS integration for M4). The integration point is
+  `POST /internal/v1/dispatch/assignments` with the trip id, which is already
+  idempotent per trip — exactly what an event consumer needs.
+* Service-to-service authentication for the `/internal` namespace.
 
-* Consume `dispatch-commands`; on `trip.driver-assigned` move
-  `REQUESTED → MATCHING → DRIVER_ASSIGNED` through the existing state machine.
-* Publish `trip.requested` to `trip-events` — via a **transactional outbox**
-  table polled by a scheduler, so a publish failure cannot desynchronise state.
-* `POST /api/v1/trips/{id}/assign` (internal) or event-only assignment —
-  decided by whether Dispatch owns the write.
-
-**Infrastructure**
-
-* DynamoDB table created by an init job (`driver-locations`, `driverId` PK,
-  TTL attribute `expiresAt`).
-* ElasticMQ queue consumers with explicit DLQ handling and idempotent handlers.
-
-**Tests**
-
-* Geohash neighbour search correctness (unit), matching scoring (unit),
-  end-to-end request → assigned over the emulated queue (integration).
-* Concurrency: two riders cannot be assigned the same driver (conditional
-  DynamoDB write + test).
 
 ---
 

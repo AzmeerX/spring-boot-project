@@ -1,0 +1,260 @@
+package com.raahi.dispatch.service;
+
+import com.raahi.dispatch.domain.Assignment;
+import com.raahi.dispatch.domain.AssignmentStatus;
+import com.raahi.dispatch.domain.Driver;
+import com.raahi.dispatch.domain.DriverCandidate;
+import com.raahi.dispatch.domain.DriverStatus;
+import com.raahi.dispatch.domain.Geo;
+import com.raahi.dispatch.domain.GeoPoint;
+import com.raahi.dispatch.domain.exception.AssignmentConflictException;
+import com.raahi.dispatch.domain.exception.AssignmentNotFoundException;
+import com.raahi.dispatch.domain.exception.ConcurrentUpdateException;
+import com.raahi.dispatch.domain.exception.DriverNotFoundException;
+import com.raahi.dispatch.domain.exception.InvalidAssignmentStateException;
+import com.raahi.dispatch.domain.exception.NoDriverAvailableException;
+import com.raahi.dispatch.repository.AssignmentRepository;
+import com.raahi.dispatch.repository.DriverRepository;
+import com.raahi.dispatch.repository.ReservationOutcome;
+import com.raahi.dispatch.repository.TransitionOutcome;
+import org.springframework.stereotype.Service;
+
+import java.math.BigDecimal;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.function.BiConsumer;
+
+/**
+ * The dispatch use cases: assign a driver to a trip and drive the assignment
+ * through its lifecycle.
+ *
+ * <p>Correctness rests on three things, in this order:</p>
+ * <ol>
+ *   <li>the assignment record's primary key is the trip id, so a trip can only
+ *       ever have one assignment;</li>
+ *   <li>the reservation is one DynamoDB transaction with a condition on the
+ *       driver (still AVAILABLE, no active trip) and on the assignment (does not
+ *       exist yet);</li>
+ *   <li>a failed condition is an expected outcome that moves the loop to the
+ *       next candidate — never an exception that leaves half a reservation
+ *       behind.</li>
+ * </ol>
+ *
+ * <p>There is no application lock anywhere. The loop is optimistic: candidates
+ * are tried in distance order and each attempt either wins atomically or is
+ * discarded by DynamoDB.</p>
+ */
+@Service
+public class DispatchService {
+
+    private static final int RESERVATION_ATTEMPTS = 2;
+
+    /** How many times a lifecycle transition may be re-planned after a lost race. */
+    private static final int TRANSITION_ATTEMPTS = 3;
+
+    private final AssignmentRepository assignments;
+    private final DriverRepository drivers;
+    private final NearbyDriverService nearby;
+    private final Clock clock;
+
+    public DispatchService(AssignmentRepository assignments,
+                           DriverRepository drivers,
+                           NearbyDriverService nearby,
+                           Clock clock) {
+        this.assignments = assignments;
+        this.drivers = drivers;
+        this.nearby = nearby;
+        this.clock = clock;
+    }
+
+    /**
+     * Assigns the nearest free driver to the trip.
+     *
+     * @throws AssignmentConflictException when the trip already has an assignment
+     *                                     created from a different request
+     * @throws NoDriverAvailableException  when no candidate could be reserved
+     */
+    public DispatchResult assign(UUID tripId, GeoPoint pickup, BigDecimal requestedRadiusKm) {
+        BigDecimal radiusKm = nearby.resolveRadius(requestedRadiusKm);
+        String fingerprint = RequestFingerprint.of(tripId, pickup, radiusKm);
+
+        Optional<Assignment> existing = assignments.findByTripId(tripId);
+        if (existing.isPresent()) {
+            return replayOrConflict(existing.get(), fingerprint);
+        }
+
+        List<DriverCandidate> candidates = nearby.findNearby(pickup, radiusKm);
+        int considered = 0;
+
+        for (DriverCandidate candidate : candidates) {
+            considered++;
+            ReservationOutcome outcome = attemptReservation(
+                    tripId, pickup, radiusKm, fingerprint, candidate.getDriver().getDriverId());
+
+            if (outcome == ReservationOutcome.RESERVED) {
+                Assignment stored = assignments.findByTripId(tripId)
+                        .orElseThrow(() -> new IllegalStateException(
+                                "Assignment for trip " + tripId + " vanished after a successful reservation"));
+                Driver driver = drivers.findById(stored.getDriverId())
+                        .orElseThrow(() -> new DriverNotFoundException(stored.getDriverId()));
+                return DispatchResult.assigned(stored, driver, distance(stored, driver));
+            }
+            if (outcome == ReservationOutcome.TRIP_ALREADY_ASSIGNED) {
+                // A concurrent duplicate won the race; answer with its result.
+                return replayOrConflict(requireAssignment(tripId), fingerprint);
+            }
+            // DRIVER_TAKEN / TRANSACTION_CONFLICT: this candidate is gone, try the next.
+        }
+
+        throw new NoDriverAvailableException(radiusKm, considered);
+    }
+
+    /**
+     * One reservation attempt. The driver is re-read immediately before the
+     * transaction because the candidate came from a GSI, and GSI reads are
+     * eventually consistent: the index may still list a driver that has just
+     * been reserved. The transaction's condition is the real guard; the re-read
+     * only avoids sending a write that is certain to fail.
+     */
+    private ReservationOutcome attemptReservation(UUID tripId,
+                                                  GeoPoint pickup,
+                                                  BigDecimal radiusKm,
+                                                  String fingerprint,
+                                                  UUID driverId) {
+        ReservationOutcome outcome = ReservationOutcome.TRANSACTION_CONFLICT;
+        for (int attempt = 0; attempt < RESERVATION_ATTEMPTS; attempt++) {
+            Instant now = Instant.now(clock);
+            Driver driver = drivers.findById(driverId).orElse(null);
+            if (driver == null || driver.getStatus() != DriverStatus.AVAILABLE
+                    || driver.getActiveTripId() != null) {
+                return ReservationOutcome.DRIVER_TAKEN;
+            }
+            driver.reserve(tripId, now);
+            Assignment assignment = Assignment.assigned(tripId, driverId, fingerprint, pickup, radiusKm, now);
+            outcome = assignments.tryReserve(assignment, driver);
+            if (outcome != ReservationOutcome.TRANSACTION_CONFLICT) {
+                return outcome;
+            }
+        }
+        return outcome;
+    }
+
+    public DispatchResult get(UUID tripId) {
+        Assignment assignment = requireAssignment(tripId);
+        Driver driver = drivers.findById(assignment.getDriverId())
+                .orElseThrow(() -> new DriverNotFoundException(assignment.getDriverId()));
+        return DispatchResult.view(assignment, driver, distance(assignment, driver));
+    }
+
+    /** Driver RESERVED -> ON_TRIP, assignment ASSIGNED -> ACCEPTED. */
+    public DispatchResult accept(UUID tripId) {
+        return transitionTo(tripId, AssignmentStatus.ACCEPTED, "accepted",
+                (now, assignment) -> assignment.accept(now),
+                (now, driver) -> driver.acceptTrip(now));
+    }
+
+    /** Driver RESERVED -> AVAILABLE (released), assignment ASSIGNED -> CANCELLED. */
+    public DispatchResult cancel(UUID tripId) {
+        return transitionTo(tripId, AssignmentStatus.CANCELLED, "cancelled",
+                (now, assignment) -> assignment.cancel(now),
+                (now, driver) -> driver.release(tripId, now));
+    }
+
+    /** Driver ON_TRIP -> AVAILABLE, assignment ACCEPTED -> COMPLETED. */
+    public DispatchResult complete(UUID tripId) {
+        return transitionTo(tripId, AssignmentStatus.COMPLETED, "completed",
+                (now, assignment) -> assignment.complete(now),
+                (now, driver) -> driver.release(tripId, now));
+    }
+
+    /**
+     * Applies a two-record transition atomically.
+     *
+     * <p>Repeating the operation that has already been applied returns the
+     * current state (idempotent). Repeating it in a state that the lifecycle
+     * does not allow is a 409. Losing a race is resolved by re-reading and
+     * re-planning, not by guessing: a driver revision conflict means a location
+     * update or another mutation landed between the read and the write, so the
+     * only safe answer is to start from the fresh state again.</p>
+     */
+    private DispatchResult transitionTo(UUID tripId,
+                                        AssignmentStatus target,
+                                        String action,
+                                        BiConsumer<Instant, Assignment> assignmentStep,
+                                        BiConsumer<Instant, Driver> driverStep) {
+        for (int attempt = 0; attempt < TRANSITION_ATTEMPTS; attempt++) {
+            Assignment assignment = requireAssignment(tripId);
+
+            if (assignment.getStatus() == target) {
+                return replay(assignment);
+            }
+            if (!assignment.getStatus().canTransitionTo(target)) {
+                throw new InvalidAssignmentStateException(tripId, assignment.getStatus(), action);
+            }
+
+            Driver driver = drivers.findById(assignment.getDriverId())
+                    .orElseThrow(() -> new DriverNotFoundException(assignment.getDriverId()));
+
+            Instant now = Instant.now(clock);
+            Assignment updatedAssignment = assignment.copy();
+            assignmentStep.accept(now, updatedAssignment);
+
+            Driver updatedDriver = driver.copy();
+            driverStep.accept(now, updatedDriver);
+
+            TransitionOutcome outcome =
+                    assignments.applyTransition(assignment, driver, updatedAssignment, updatedDriver);
+
+            if (outcome == TransitionOutcome.APPLIED) {
+                return DispatchResult.transitioned(updatedAssignment, updatedDriver,
+                        distance(updatedAssignment, updatedDriver));
+            }
+            if (outcome == TransitionOutcome.ASSIGNMENT_CONFLICT) {
+                // The assignment moved on under us: replay if it reached the
+                // target, otherwise the lifecycle forbids the transition.
+                Assignment latest = requireAssignment(tripId);
+                if (latest.getStatus() == target) {
+                    return replay(latest);
+                }
+                throw new InvalidAssignmentStateException(tripId, latest.getStatus(), action);
+            }
+            // DRIVER_CONFLICT means a location update (or another mutation) won
+            // the race and the driver's revision moved on. The snapshot used for
+            // this attempt is now worthless, so loop: the next iteration re-reads
+            // the assignment and the driver from DynamoDB, re-checks that the
+            // transition is still legal for the fresh status, and rebuilds the
+            // request from the freshest geoCell / availabilityKey. A genuine
+            // invalid state is not retried — re-planning throws
+            // InvalidDriverStateException before any write is attempted.
+            // TRANSACTION_CONFLICT is DynamoDB asking for the same thing.
+        }
+        throw new ConcurrentUpdateException(
+                "Assignment " + tripId + " could not be " + action
+                        + ": the driver kept changing concurrently; retry the request");
+    }
+
+    private Assignment requireAssignment(UUID tripId) {
+        return assignments.findByTripId(tripId)
+                .orElseThrow(() -> new AssignmentNotFoundException(tripId));
+    }
+
+    private DispatchResult replayOrConflict(Assignment existing, String fingerprint) {
+        if (!existing.matches(fingerprint)) {
+            throw new AssignmentConflictException(existing.getTripId());
+        }
+        return replay(existing);
+    }
+
+    private DispatchResult replay(Assignment assignment) {
+        Driver driver = drivers.findById(assignment.getDriverId())
+                .orElseThrow(() -> new DriverNotFoundException(assignment.getDriverId()));
+        return DispatchResult.replayed(assignment, driver, distance(assignment, driver));
+    }
+
+    private BigDecimal distance(Assignment assignment, Driver driver) {
+        return driver.hasLocation() ? Geo.distanceKm(assignment.pickup(), driver.location()) : null;
+    }
+}

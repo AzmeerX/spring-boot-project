@@ -178,6 +178,72 @@ services:
     networks:
       - raahi
 
+  # -------------------------------------------------------------------------
+  # Dispatch Service — driver availability, geospatial search and assignment.
+  # Independent of the Trip Service: its own port, its own store (DynamoDB),
+  # its own lifecycle. Startable on its own with
+  #   docker compose up --build dispatch-service
+  # -------------------------------------------------------------------------
+  dispatch-service:
+    build:
+      context: ./dispatch-service
+      dockerfile: Dockerfile
+    image: raahi/dispatch-service:1.0.0
+    container_name: raahi-dispatch-service
+    ports:
+      - "${DISPATCH_SERVICE_PORT:-8081}:8081"
+    environment:
+      # DynamoDB Local by internal DNS name, never a real AWS endpoint.
+      RAAHI_DYNAMODB_ENDPOINT: http://dynamodb:8000
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
+      DISPATCH_DRIVERS_TABLE: ${DISPATCH_DRIVERS_TABLE:-raahi-drivers}
+      DISPATCH_ASSIGNMENTS_TABLE: ${DISPATCH_ASSIGNMENTS_TABLE:-raahi-assignments}
+      DISPATCH_DEFAULT_RADIUS_KM: ${DISPATCH_DEFAULT_RADIUS_KM:-5}
+      DISPATCH_MAX_RADIUS_KM: ${DISPATCH_MAX_RADIUS_KM:-10}
+      DISPATCH_STALE_LOCATION_AFTER: ${DISPATCH_STALE_LOCATION_AFTER:-5m}
+      DISPATCH_CELL_PRECISION: ${DISPATCH_CELL_PRECISION:-5}
+    depends_on:
+      dynamodb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8081/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
+    restart: unless-stopped
+    networks:
+      - raahi
+
+  # -------------------------------------------------------------------------
+  # Dispatch test runner — `docker compose --profile test run --rm dispatch-tests`
+  #
+  # Runs `mvn verify` (unit + integration) against DynamoDB Local. Uses its own
+  # table names so a test run never touches the data of a running service.
+  # -------------------------------------------------------------------------
+  dispatch-tests:
+    image: maven:3.9.9-eclipse-temurin-8
+    profiles: ["test"]
+    working_dir: /workspace
+    volumes:
+      - ./dispatch-service:/workspace
+      - maven-repository:/root/.m2
+    environment:
+      RAAHI_DYNAMODB_ENDPOINT: http://dynamodb:8000
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: local
+      AWS_SECRET_ACCESS_KEY: local
+      DISPATCH_DRIVERS_TABLE: ${DISPATCH_TEST_DRIVERS_TABLE:-raahi-dispatch-test-drivers}
+      DISPATCH_ASSIGNMENTS_TABLE: ${DISPATCH_TEST_ASSIGNMENTS_TABLE:-raahi-dispatch-test-assignments}
+    depends_on:
+      dynamodb:
+        condition: service_healthy
+    command: ["mvn", "-B", "verify"]
+    networks:
+      - raahi
+
 volumes:
   postgres-data:
   dynamodb-data:

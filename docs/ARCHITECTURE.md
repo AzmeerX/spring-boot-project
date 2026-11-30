@@ -1,7 +1,8 @@
 # Raahi — Architecture
 
-Status: **Milestone 1 complete** (Trip Service only, plus the infrastructure the
-Dispatch and Payment services will use).
+Status: **Milestone 1 complete and hardened** (Trip Service) and
+**Milestone 2 complete** (Dispatch Service). The Payment Service and the event
+integration are still ahead.
 
 ---
 
@@ -14,7 +15,7 @@ added without reworking the stack.
 | Service | Responsibility | Status |
 |---|---|---|
 | **Trip Service** | Ride creation, trip lifecycle, fare estimation | **implemented** |
-| Dispatch Service | Driver availability, live locations, matching | milestone 2 |
+| **Dispatch Service** | Driver availability, live locations, matching | **implemented** |
 | Payment Service | Transactions, payment lifecycle, ledger | milestone 3 |
 
 Non-negotiable platform choices: Java 8, Spring Boot 2.7.18, Maven,
@@ -364,3 +365,273 @@ that looks green.
   the Trip Service only carries the `fare_amount` it estimated.
 * **No shared database.** Each service owns its schema; cross-service reads go
   through APIs or events.
+
+---
+
+## 11. Dispatch Service (Milestone 2)
+
+An independently deployable service (`dispatch-service/`, port **8081**). It owns
+drivers, their positions and the assignment of a driver to a trip. It has its own
+Maven module, Dockerfile, configuration, error contract and tables; nothing is
+shared with the Trip Service except the HTTP boundary.
+
+```
+Trip Service (8080)          Dispatch Service (8081)
+   PostgreSQL 16                 DynamoDB Local
+   trips, idempotency_keys       raahi-drivers (+ GSI), raahi-assignments
+```
+
+### 11.1 Layering
+
+```
+api/            DriverController, DispatchController, DTOs, ApiError
+service/        DriverService, NearbyDriverService, DispatchService
+domain/         Driver, Assignment, DriverStatus, AssignmentStatus, Geo, Geohash, GeoGrid
+repository/     DriverRepository, AssignmentRepository (+ DynamoDB implementations, item mappers)
+config/         DispatchProperties, DynamoDbClient, DynamoDbTableInitializer
+```
+
+Same dependency rule as the Trip Service: controllers translate, services
+orchestrate, the domain enforces rules, repositories own the store.
+
+### 11.2 DynamoDB schema
+
+**`raahi-drivers`** — partition key `driverId` (S), `PAY_PER_REQUEST`.
+
+| Attribute | Type | Notes |
+|---|---|---|
+| driverId | S | UUID, partition key |
+| name, vehicleType, vehicleModel, vehiclePlate, vehicleColor | S | vehicle snapshot |
+| status | S | OFFLINE / AVAILABLE / RESERVED / ON_TRIP |
+| latitude, longitude | N | absent until the driver reports a position |
+| geoCell | S | geohash, precision 5 |
+| locationUpdatedAt | S | ISO-8601 UTC, used for the staleness window |
+| availabilityKey | S | **sparse** index key, `AVAILABLE#<geoCell>`; exists only while AVAILABLE |
+| activeTripId | S | present only while RESERVED or ON_TRIP |
+| revision | N | optimistic-concurrency counter; absent reads as 0 (items written before it existed) |
+| createdAt, updatedAt | S | ISO-8601 UTC |
+
+GSI **`availability-index`**: partition key `availabilityKey`, sort key `driverId`,
+projection `ALL`. Because `availabilityKey` is removed the moment a driver stops
+being AVAILABLE, the index is sparse: offline, reserved and on-trip drivers are
+not in it at all. A nearby query therefore reads only dispatchable drivers, and a
+reservation that takes a driver out of circulation is the same write that removes
+it from the index.
+
+**`raahi-assignments`** — partition key `tripId` (S), `PAY_PER_REQUEST`, no GSI.
+
+| Attribute | Type | Notes |
+|---|---|---|
+| tripId | S | partition key; **the uniqueness constraint is the key itself** |
+| driverId | S | the reserved driver |
+| status | S | ASSIGNED / ACCEPTED / CANCELLED / COMPLETED |
+| requestFingerprint | S | SHA-256 of tripId + pickup + radius |
+| pickupLatitude, pickupLongitude, radiusKm | N | the request that created it |
+| assignedAt, updatedAt | S | UTC |
+| acceptedAt, cancelledAt, completedAt | S | set by the transition that applied |
+
+No secondary index on assignments on purpose: the only access pattern is "by
+trip", which the primary key serves. Adding one would cost write capacity and buy
+nothing today.
+
+Tables and the index are created by `DynamoDbTableInitializer` at startup:
+`CreateTable` (idempotent — `ResourceInUseException` means "already there"), then
+a bounded `DescribeTable` poll until the table **and the index** report ACTIVE. A
+startup that cannot reach DynamoDB fails loudly instead of serving 500s later.
+
+### 11.3 Spatial indexing strategy
+
+* **Cell size.** Geohash precision 5: 13 longitude bits, 12 latitude bits, so a
+  cell is 0.043945° × 0.043945° (≈ 4.9 km × 4.4 km at Dubai's latitude). Stored
+  cell and queried cell always use the same configured precision — mixing them
+  would produce empty results, which is why precision is configuration and not a
+  per-query choice.
+* **Candidate cells come from the bounding box, not the centre cell.** For radius
+  *r* the service computes the lat/lon box that contains the circle (the longitude
+  span is widened by `1/cos(latitude)`) and enumerates every precision-5 cell
+  intersecting it on an integer row/column grid. Neighbouring cells and edge cases
+  therefore fall out of the geometry: a driver 5 m outside the centre cell is
+  still found.
+* **Antimeridian.** Longitude columns are enumerated modulo the column count, so a
+  box crossing ±180 yields cells on both sides instead of an empty set.
+* **Cell budget.** `maxCellsPerSearch` (default 64) caps the fan-out. A 5 km search
+  needs 9 cells, a 10 km search 30; a radius that would need more is rejected with
+  a 400 rather than turned into a table scan. `maxRadiusKm` (default 10) bounds the
+  request itself.
+* **Exact filter.** Every candidate is then measured with Haversine and dropped if
+  it is outside the radius, so cells never leak a driver beyond the requested
+  distance.
+* **Staleness.** A driver whose `locationUpdatedAt` is older than
+  `staleLocationAfter` (default 5 min) is excluded: an ETA from an old position is
+  a promise nobody can keep. Drivers with no position are excluded too.
+* **Ordering.** Distance ascending, then `driverId` — deterministic ties make both
+  tests and repeat assignments reproducible.
+
+Limitations, stated plainly: one precision means one index; a much larger radius
+needs many cell queries (that is what the budget rejects), a much denser fleet per
+cell needs pagination (implemented, 20 pages capped), and a production system at
+scale would move to a multi-resolution index (quadtree / hex) or a dedicated geo
+service.
+
+### 11.4 Driver lifecycle
+
+```
+OFFLINE --goAvailable--> AVAILABLE --reserve--> RESERVED --accept--> ON_TRIP
+   ^                        |                     |                    |
+   +-----goOffline----------+                     |                    |
+                            |                     |                    |
+                            +-----cancel----------+-----complete-------+
+```
+
+`AVAILABLE` and `OFFLINE` are driver-controlled (`PUT .../availability`).
+`RESERVED` and `ON_TRIP` are system-controlled: the endpoint rejects them with a
+400, and they are only reachable through a dispatch transaction. A driver that is
+RESERVED or ON_TRIP cannot take itself offline (409) — otherwise a trip would
+exist with nobody driving it.
+
+Location updates never touch status, assignment or trip fields. An update older
+than the stored `locationUpdatedAt` is ignored (returned unchanged), so a
+reconnecting device cannot teleport a driver backwards; a timestamp more than a
+minute in the future is rejected.
+
+**Every driver write carries a revision guard.** The driver item holds a
+`revision` counter, and each conditional write requires the revision the caller
+read and stores `revision + 1` (see §11.8). This is what makes concurrent
+availability, location and dispatch writes safe against each other: a location
+write built from a snapshot taken before a reservation cannot land, because the
+reservation already moved the revision on. Guarding on `locationUpdatedAt` alone
+would not have covered that case — a stale availability write could still have
+rewritten `geoCell` / `availabilityKey` from an older position.
+
+### 11.5 The assignment transaction
+
+`POST /internal/v1/dispatch/assignments` with `{tripId, pickup, radiusKm}`:
+
+1. Resolve the radius (default/maximum) and compute the request fingerprint.
+2. If an assignment already exists for the trip: same fingerprint → replay (200,
+   `X-Assignment-Replayed: true`); different → 409 `ASSIGNMENT_CONFLICT`.
+3. Rank nearby AVAILABLE drivers by exact distance.
+4. For each candidate, in order, attempt **one** transaction:
+
+```
+TransactWriteItems
+  Update raahi-drivers      Key: driverId
+    SET    status = RESERVED, activeTripId = <tripId>, updatedAt = now
+    REMOVE availabilityKey
+    IF     status = AVAILABLE AND attribute_not_exists(activeTripId)
+
+  Put    raahi-assignments  Item: {tripId, driverId, ASSIGNED, fingerprint, ...}
+    IF     attribute_not_exists(tripId)
+```
+
+5. Interpret the outcome: `RESERVED` → done; `DRIVER_TAKEN` → next candidate;
+   `TRIP_ALREADY_ASSIGNED` → re-read and replay; `TRANSACTION_CONFLICT` → retry the
+   same candidate once, then move on.
+6. If every candidate fails → 409 `NO_DRIVER_AVAILABLE` (with how many candidates
+   were considered).
+
+The driver is re-read immediately before the transaction because the candidate came
+from a GSI and GSI reads are eventually consistent; the transaction's conditions,
+not that read, are what actually decide the outcome.
+
+Lifecycle transitions use the same shape — one transaction, two conditional
+updates:
+
+| Action | Driver | Assignment |
+|---|---|---|
+| accept | RESERVED → ON_TRIP (same trip) | ASSIGNED → ACCEPTED |
+| cancel | RESERVED → AVAILABLE, clear trip, restore index key | ASSIGNED → CANCELLED |
+| complete | ON_TRIP → AVAILABLE, clear trip, restore index key | ACCEPTED → COMPLETED |
+
+Repeating an operation that is already applied returns the current state (200,
+idempotent); repeating it in a state the lifecycle forbids is a 409. Losing a race
+is resolved by re-reading the assignment, never by guessing.
+
+### 11.6 Why this is concurrency-safe
+
+* Two trips cannot reserve one driver: the driver condition (`status = AVAILABLE
+  AND attribute_not_exists(activeTripId)`) fails for the loser, and its transaction
+  is cancelled as a whole.
+* One trip cannot get two drivers: the assignment `Put` is conditional on
+  `attribute_not_exists(tripId)`, and `tripId` is the partition key.
+* No partial reservations: DynamoDB applies a transaction entirely or not at all,
+  so "driver reserved, assignment missing" cannot exist.
+* No Java locks, no `synchronized`, no in-memory state: correctness is enforced by
+  the database, so it holds across instances and restarts.
+* All reads that drive decisions are `consistentRead = true`, except the GSI query
+  which cannot be — and whose staleness the conditions already absorb.
+
+The tests that prove it (real DynamoDB Local, real HTTP, latch-released threads):
+
+| Test | Setup | Asserted outcome |
+|---|---|---|
+| A | 1 driver, 8 different trips, 8 concurrent | exactly one 201; seven 409 `NO_DRIVER_AVAILABLE`; one assignment row; driver RESERVED by the winner |
+| B | 1 driver, 8 identical requests, same trip | all succeed; exactly one 201 and seven 200 replays; one assignment row; driver reserved once |
+| C | 2 drivers, 2 trips, concurrent | both 201, on different drivers, two assignment rows |
+
+### 11.7 Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `RAAHI_DYNAMODB_ENDPOINT` | `http://localhost:8000` | DynamoDB Local endpoint (compose: `http://dynamodb:8000`) |
+| `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | `us-east-1`, `local`, `local` | dummy local credentials |
+| `DISPATCH_DRIVERS_TABLE` / `DISPATCH_ASSIGNMENTS_TABLE` | `raahi-drivers` / `raahi-assignments` | table names |
+| `DISPATCH_DEFAULT_RADIUS_KM` / `DISPATCH_MAX_RADIUS_KM` | `5` / `10` | search radius default and ceiling |
+| `DISPATCH_STALE_LOCATION_AFTER` | `5m` | positions older than this are not dispatched |
+| `DISPATCH_CELL_PRECISION` | `5` | geohash precision (index AND query) |
+| `DISPATCH_TABLE_READY_TIMEOUT` | `60s` | how long startup waits for table/index ACTIVE |
+
+### 11.8 Optimistic concurrency on the driver item
+
+Dispatch is not the only writer of a driver. A driver going online, a device
+reporting a position and a reservation can all be in flight at the same instant,
+and each of them is a read-modify-write over the same item. The guard is a single
+mechanism, `RevisionGuard`, applied by every write path:
+
+```
+SET ..., #revision = :newRevision
+IF  <status/location conditions> AND #revision = :expectedRevision
+```
+
+* The caller reads the driver (revision *r*), plans the change, and the write
+  carries `expectedRevision = r` and stores `r + 1`.
+* If anything else wrote the item in between, the condition fails, the write does
+  nothing, and the repository reports "lost the race" instead of throwing — for
+  driver traffic that is an expected outcome, not an error.
+* The service reacts by re-reading and re-planning: `DriverService` up to three
+  times for availability and location, `DispatchService` up to three times for a
+  lifecycle transition. Exhausting the budget is a 409 `CONCURRENT_UPDATE`, never
+  a silent overwrite.
+* Revision 0 is the migration path: items written before the counter existed carry
+  no attribute, so the condition accepts `attribute_not_exists(revision)` exactly
+  once and the write initialises the field. Two writers that both read "missing"
+  cannot both land — the first one creates it.
+* A reservation and a transition are transactions over two items; both driver
+  legs carry the same guard, so a stale `availabilityKey` can never be written
+  back over a fresh one. The transition leg's condition is
+  `#s = :expectedStatus AND <activeTripId condition> AND #revision = :expectedRevision`,
+  and its update stores `#revision = :newRevision`.
+
+The guard is not optional per path, and the tests hold it to that:
+
+* `DriverTransitionRaceIT` forces each order of a location update against a
+  cancel and against a completion (four tests), plus three consecutive stale
+  transition attempts. In every case the stale write is refused, the persisted
+  revision, coordinates, `geoCell`, `availabilityKey` and assignment status are
+  asserted, and the nearby-search result is checked over HTTP.
+* `LifecycleContentionIT` releases concurrent accept/cancel, two admits of the
+  same accept and four completions from a latch, and asserts mutual exclusion
+  plus exactly one revision increment.
+* `DriverServiceTest` / `DispatchServiceTest` prove the retry and exhaustion
+  semantics at unit level: a revision conflict is re-planned, and exhausting the
+  bounded budget is a 409 `CONCURRENT_UPDATE`.
+
+Classification order matters: a transaction that touches both records reports
+the assignment condition before the driver's, so a fully stale snapshot reads as
+`ASSIGNMENT_CONFLICT` (no retry possible), while a driver-only conflict reads as
+`DRIVER_CONFLICT` (retry with a fresh read).
+
+The unit tests assert the guard itself (the write carries the revision that was
+read; a conflict is re-planned and eventually reported), and the integration
+tests exercise it end to end: `DriverApiIT.outOfOrderLocationIsIgnored` and the
+concurrency suite run real conditional writes against DynamoDB Local.

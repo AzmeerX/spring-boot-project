@@ -1,0 +1,594 @@
+{
+  "info": {
+    "name": "Raahi — Dispatch Service (Milestone 2)",
+    "description": "Dispatch Service API for the Raahi ride-hailing platform.\n\nEndpoints implemented in Milestone 2 (port 8081):\n- POST /api/v1/drivers                                  Register a driver (optionally with a position)\n- GET  /api/v1/drivers/{driverId}                       Retrieve a driver\n- PUT  /api/v1/drivers/{driverId}/availability          Driver goes AVAILABLE or OFFLINE\n- PUT  /api/v1/drivers/{driverId}/location              Report a position\n- GET  /api/v1/drivers/nearby?latitude=&longitude=      AVAILABLE drivers inside the radius, nearest first\n- POST /internal/v1/dispatch/assignments                Reserve the nearest driver for a trip\n- GET  /internal/v1/dispatch/assignments/{tripId}       Current assignment\n- POST /internal/v1/dispatch/assignments/{tripId}/accept    Driver takes the trip\n- POST /internal/v1/dispatch/assignments/{tripId}/cancel    Release a reservation\n- POST /internal/v1/dispatch/assignments/{tripId}/complete  Finish the trip\n\nRun the stack first (DynamoDB Local + Dispatch Service):\n    docker compose up --build dispatch-service\n\nThen send the requests in order. \"Register an available driver\" stores the returned\nid in {{driverId}} and the assignment requests store their trip id in {{tripId}} /\n{{tripId2}}, so the follow-up requests work without copy/paste. The folder order is\nthe intended lifecycle: register -> search -> assign -> replay -> accept -> complete,\nthen a second trip that is cancelled instead.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:8081",
+      "type": "string"
+    },
+    {
+      "key": "driverId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "tripId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "tripId2",
+      "value": "",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "Health",
+      "item": [
+        {
+          "name": "Actuator health",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/actuator/health",
+              "host": ["{{baseUrl}}"],
+              "path": ["actuator", "health"]
+            },
+            "description": "Liveness/readiness probe. Reports DOWN when DynamoDB Local is unreachable."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Drivers",
+      "item": [
+        {
+          "name": "Register an available driver",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('201 Created', function () {",
+                  "    pm.response.to.have.status(201);",
+                  "});",
+                  "",
+                  "pm.test('Location header points at the new driver', function () {",
+                  "    pm.expect(pm.response.headers.get('Location')).to.include('/api/v1/drivers/');",
+                  "});",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('Driver is AVAILABLE with a geohash cell', function () {",
+                  "    pm.expect(body.status).to.eql('AVAILABLE');",
+                  "    pm.expect(body.geoCell).to.be.a('string').and.have.lengthOf(5);",
+                  "});",
+                  "",
+                  "pm.collectionVariables.set('driverId', body.driverId);",
+                  "console.log('driverId =', body.driverId, 'cell =', body.geoCell);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Ayesha Khan\",\n  \"vehicle\": {\n    \"type\": \"SEDAN\",\n    \"model\": \"Toyota Camry\",\n    \"plateNumber\": \"DXB-12345\",\n    \"color\": \"White\"\n  },\n  \"latitude\": 25.081,\n  \"longitude\": 55.14,\n  \"status\": \"AVAILABLE\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/drivers",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "drivers"]
+            },
+            "description": "Registers a driver. status is optional (OFFLINE when omitted); latitude/longitude must be sent together. The id is optional too — supplying it makes a retry a clean 409."
+          },
+          "response": []
+        },
+        {
+          "name": "Get the driver",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/drivers/{{driverId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "drivers", "{{driverId}}"]
+            },
+            "description": "Reads the stored driver: status, position, geohash cell and active trip."
+          },
+          "response": []
+        },
+        {
+          "name": "Find nearby drivers",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('Returns a distance-sorted array', function () {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.be.an('array');",
+                  "    const distances = body.map(d => d.distanceKm);",
+                  "    pm.expect(distances).to.eql(distances.slice().sort((a, b) => a - b));",
+                  "});",
+                  "",
+                  "pm.test('No driver is further than the radius', function () {",
+                  "    pm.response.json().forEach(d => pm.expect(d.distanceKm).to.be.at.most(5));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/drivers/nearby?latitude=25.08&longitude=55.14&radiusKm=5",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "drivers", "nearby"],
+              "query": [
+                {
+                  "key": "latitude",
+                  "value": "25.08"
+                },
+                {
+                  "key": "longitude",
+                  "value": "55.14"
+                },
+                {
+                  "key": "radiusKm",
+                  "value": "5",
+                  "description": "Optional; the configured default is used when omitted. Above the configured maximum (10 km by default) is a 400."
+                }
+              ]
+            },
+            "description": "AVAILABLE, non-stale drivers inside the radius, nearest first. Uses the sparse geohash GSI to narrow candidates, then Haversine to decide."
+          },
+          "response": []
+        },
+        {
+          "name": "Go offline",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('Driver is OFFLINE and leaves the nearby index', function () {",
+                  "    pm.expect(pm.response.json().status).to.eql('OFFLINE');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"status\": \"OFFLINE\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/drivers/{{driverId}}/availability",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "drivers", "{{driverId}}", "availability"]
+            },
+            "description": "Driver-controlled transition. RESERVED and ON_TRIP are rejected here (400) and a reserved driver cannot go offline (409)."
+          },
+          "response": []
+        },
+        {
+          "name": "Go available again",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('Driver is AVAILABLE and searchable again', function () {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.eql('AVAILABLE');",
+                  "    pm.expect(body.geoCell).to.be.a('string');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"status\": \"AVAILABLE\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/drivers/{{driverId}}/availability",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "drivers", "{{driverId}}", "availability"]
+            },
+            "description": "Going AVAILABLE requires a known position; without one the answer is 400 INVALID_REQUEST."
+          },
+          "response": []
+        },
+        {
+          "name": "Update location",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"latitude\": 25.081,\n  \"longitude\": 55.14\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/drivers/{{driverId}}/location",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "drivers", "{{driverId}}", "location"]
+            },
+            "description": "Records a position without touching status or assignment. timestamp is optional (server time when absent); a position older than the stored one is ignored."
+          },
+          "response": []
+        }
+      ]
+    },
+    {
+      "name": "Dispatch",
+      "item": [
+        {
+          "name": "Assign a driver to a trip",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('201 Created', function () {",
+                  "    pm.response.to.have.status(201);",
+                  "});",
+                  "",
+                  "pm.test('Location header points at the assignment', function () {",
+                  "    pm.expect(pm.response.headers.get('Location')).to.include('/internal/v1/dispatch/assignments/');",
+                  "});",
+                  "",
+                  "const body = pm.response.json();",
+                  "pm.test('Assignment is ASSIGNED and the driver is RESERVED', function () {",
+                  "    pm.expect(body.status).to.eql('ASSIGNED');",
+                  "    pm.expect(body.driver.status).to.eql('RESERVED');",
+                  "    pm.expect(body.distanceKm).to.be.at.most(5);",
+                  "});",
+                  "",
+                  "pm.collectionVariables.set('tripId', body.tripId);",
+                  "console.log('tripId =', body.tripId, 'driverId =', body.driverId, 'distanceKm =', body.distanceKm);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"tripId\": \"22222222-2222-4222-8222-222222222222\",\n  \"pickupLatitude\": 25.08,\n  \"pickupLongitude\": 55.14,\n  \"radiusKm\": 5\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/internal/v1/dispatch/assignments",
+              "host": ["{{baseUrl}}"],
+              "path": ["internal", "v1", "dispatch", "assignments"]
+            },
+            "description": "Reserves the nearest AVAILABLE driver in one DynamoDB transaction (driver conditional update + assignment conditional put). No candidate -> 409 NO_DRIVER_AVAILABLE. Send it twice to see the replay."
+          },
+          "response": []
+        },
+        {
+          "name": "Retry the same assignment (replay)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('Marked as a replay', function () {",
+                  "    pm.expect(pm.response.headers.get('X-Assignment-Replayed')).to.eql('true');",
+                  "});",
+                  "",
+                  "pm.test('Same assignment, not a second one', function () {",
+                  "    pm.expect(pm.response.json().tripId).to.eql(pm.collectionVariables.get('tripId'));",
+                  "    pm.expect(pm.response.json().status).to.eql('ASSIGNED');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"tripId\": \"22222222-2222-4222-8222-222222222222\",\n  \"pickupLatitude\": 25.08,\n  \"pickupLongitude\": 55.14,\n  \"radiusKm\": 5\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/internal/v1/dispatch/assignments",
+              "host": ["{{baseUrl}}"],
+              "path": ["internal", "v1", "dispatch", "assignments"]
+            },
+            "description": "The same trip with the same fingerprint returns the original assignment with 200 and X-Assignment-Replayed: true. A different pickup or radius is 409 ASSIGNMENT_CONFLICT."
+          },
+          "response": []
+        },
+        {
+          "name": "Get the assignment",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/internal/v1/dispatch/assignments/{{tripId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["internal", "v1", "dispatch", "assignments", "{{tripId}}"]
+            },
+            "description": "Reads the stored assignment, including the embedded driver and the allowed next statuses."
+          },
+          "response": []
+        },
+        {
+          "name": "Accept the assignment",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('Driver drives: ON_TRIP / ACCEPTED', function () {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.eql('ACCEPTED');",
+                  "    pm.expect(body.driver.status).to.eql('ON_TRIP');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/internal/v1/dispatch/assignments/{{tripId}}/accept",
+              "host": ["{{baseUrl}}"],
+              "path": ["internal", "v1", "dispatch", "assignments", "{{tripId}}", "accept"]
+            },
+            "description": "Driver accepts: RESERVED -> ON_TRIP and ASSIGNED -> ACCEPTED, in one transaction. Repeating it is idempotent (200)."
+          },
+          "response": []
+        },
+        {
+          "name": "Complete the assignment",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('Trip closed, driver released', function () {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.eql('COMPLETED');",
+                  "    pm.expect(body.driver.status).to.eql('AVAILABLE');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/internal/v1/dispatch/assignments/{{tripId}}/complete",
+              "host": ["{{baseUrl}}"],
+              "path": ["internal", "v1", "dispatch", "assignments", "{{tripId}}", "complete"]
+            },
+            "description": "ON_TRIP -> AVAILABLE and ACCEPTED -> COMPLETED. Completing before accept is 409 INVALID_ASSIGNMENT_STATE."
+          },
+          "response": []
+        },
+        {
+          "name": "Assign a second trip",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('201 Created', function () {",
+                  "    pm.response.to.have.status(201);",
+                  "});",
+                  "",
+                  "pm.collectionVariables.set('tripId2', pm.response.json().tripId);",
+                  "console.log('tripId2 =', pm.response.json().tripId);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"tripId\": \"33333333-3333-4333-8333-333333333333\",\n  \"pickupLatitude\": 25.08,\n  \"pickupLongitude\": 55.14,\n  \"radiusKm\": 5\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{baseUrl}}/internal/v1/dispatch/assignments",
+              "host": ["{{baseUrl}}"],
+              "path": ["internal", "v1", "dispatch", "assignments"]
+            },
+            "description": "The completed trip released the driver, so the same driver can take a new trip. This assignment is then cancelled instead of completed."
+          },
+          "response": []
+        },
+        {
+          "name": "Cancel the assignment",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('200 OK', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('Reservation released', function () {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.eql('CANCELLED');",
+                  "    pm.expect(body.driver.status).to.eql('AVAILABLE');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/internal/v1/dispatch/assignments/{{tripId2}}/cancel",
+              "host": ["{{baseUrl}}"],
+              "path": ["internal", "v1", "dispatch", "assignments", "{{tripId2}}", "cancel"]
+            },
+            "description": "ASSIGNED -> CANCELLED and RESERVED -> AVAILABLE. Cancelling an accepted assignment is 409 INVALID_ASSIGNMENT_STATE; repeating a cancel is idempotent."
+          },
+          "response": []
+        },
+        {
+          "name": "Assignment for an unknown trip (404 case)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('404 Not Found', function () {",
+                  "    pm.response.to.have.status(404);",
+                  "});",
+                  "",
+                  "pm.test('Stable error code', function () {",
+                  "    pm.expect(pm.response.json().code).to.eql('ASSIGNMENT_NOT_FOUND');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/internal/v1/dispatch/assignments/44444444-4444-4444-8444-444444444444",
+              "host": ["{{baseUrl}}"],
+              "path": ["internal", "v1", "dispatch", "assignments", "44444444-4444-4444-8444-444444444444"]
+            },
+            "description": "Every error uses the same ApiError shape as the Trip Service, with a stable code."
+          },
+          "response": []
+        }
+      ]
+    }
+  ]
+}

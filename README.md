@@ -123,8 +123,12 @@ docker compose up --build
 
 The script exercises the health endpoint, a full create → read → cancel cycle,
 a second cancellation (expects 409) and two validation failures (expects 400 and
-404), printing each request and response. It exits non-zero on the first
-unexpected status.
+404), then the dispatch flow: driver registration, nearby search, assignment,
+replay (200 + `X-Assignment-Replayed`), conflicting request (409), the reserved
+driver disappearing from search, cancel, the driver reappearing, and the radius
+and unknown-driver rejections. It prints each request and response and exits
+non-zero on the first unexpected status. `SKIP_DISPATCH=1` restricts it to the
+Trip Service when only that container is running.
 
 ### Recorded run (Milestone 1, on this machine)
 
@@ -183,6 +187,41 @@ ElasticMQ  GET /?Action=ListQueues -> 6 queues: trip-events, dispatch-commands,
 DynamoDB   POST ListTables          -> {"TableNames":[]}   (reachable; tables arrive in M2)
 ```
 
+### Recorded run (Milestone 2, on this machine)
+
+Stack: `docker compose up --build -d` — five containers healthy (adds
+`raahi-dispatch-service` on port 8081). Sections 8–18 of `./scripts/smoke-test.sh`
+against it:
+
+```
+GET  /actuator/health (8081)                 -> 200 {"status":"UP"}
+
+POST /api/v1/drivers                         -> 201
+ {"driverId":"47657ed8-...","status":"AVAILABLE","geoCell":"thq93",
+  "location":{"latitude":24.137500,"longitude":54.225842},
+  "locationUpdatedAt":"2026-11-29T17:24:59.347Z"}
+
+GET  /api/v1/drivers/nearby?radiusKm=2       -> 200, the new driver first, distanceKm 0.000
+
+POST /internal/v1/dispatch/assignments       -> 201 ASSIGNED, driver 47657ed8-..., distanceKm 0.000
+
+POST .../assignments (identical body)        -> 200, X-Assignment-Replayed: true
+
+POST .../assignments (same trip, pickup +0.05) -> 409 ASSIGNMENT_CONFLICT
+
+GET  /api/v1/drivers/nearby (driver reserved) -> 200 []
+
+GET  .../assignments/{tripId}                -> 200 ASSIGNED
+
+POST .../assignments/{tripId}/cancel         -> 200 CANCELLED, driver AVAILABLE again
+
+GET  /api/v1/drivers/nearby                  -> 200, the driver is dispatchable again
+
+GET  /api/v1/drivers/nearby?radiusKm=50      -> 400 INVALID_REQUEST "radiusKm must not exceed 10 km"
+
+GET  /api/v1/drivers/{unknown}               -> 404 DRIVER_NOT_FOUND
+```
+
 Manual check — see [API reference](#api-reference) for request bodies:
 
 ```bash
@@ -194,9 +233,10 @@ curl -i -X POST http://localhost:8080/api/v1/trips \
        "dropoffLatitude":25.253174,"dropoffLongitude":55.365673}'
 ```
 
-Postman: import `postman/Raahi-Trip-Service.postman_collection.json`. The
-"Create a trip" request stores the new id in a collection variable, so the
-follow-up requests work without copy/paste.
+Postman: import `postman/Raahi-Trip-Service.postman_collection.json` (port 8080)
+and `postman/Raahi-Dispatch-Service.postman_collection.json` (port 8081). Each
+"create" request stores the new id in a collection variable, so the follow-up
+requests work without copy/paste.
 
 ---
 
@@ -331,6 +371,87 @@ Monetary values are `BigDecimal` rounded once, half-up.
 
 ---
 
+## Dispatch Service (Milestone 2)
+
+`dispatch-service/` is an independent Spring Boot service on **port 8081**: driver
+availability, live positions, geospatial search and the assignment of a driver to
+a trip. It stores everything in **DynamoDB Local** and shares nothing with the Trip
+Service except the HTTP boundary. It can be started on its own:
+
+```bash
+docker compose up --build dispatch-service
+```
+
+### Driver API (`/api/v1/drivers`)
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/v1/drivers` | register a driver (optionally with a position and initial status) |
+| GET | `/api/v1/drivers/{driverId}` | retrieve a driver |
+| PUT | `/api/v1/drivers/{driverId}/availability` | driver goes `AVAILABLE` or `OFFLINE` |
+| PUT | `/api/v1/drivers/{driverId}/location` | report a position (optional `timestamp`) |
+| GET | `/api/v1/drivers/nearby?latitude=&longitude=&radiusKm=` | AVAILABLE drivers inside the radius, nearest first |
+
+```bash
+# register an available driver
+curl -i -X POST http://localhost:8081/api/v1/drivers \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Ayesha Khan",
+       "vehicle":{"type":"SEDAN","model":"Toyota Camry","plateNumber":"DXB-12345","color":"White"},
+       "latitude":25.081,"longitude":55.14,"status":"AVAILABLE"}'
+
+# find drivers within 5 km of a pickup point
+curl 'http://localhost:8081/api/v1/drivers/nearby?latitude=25.08&longitude=55.14&radiusKm=5'
+```
+
+A driver goes `OFFLINE`/`AVAILABLE` freely; `RESERVED` and `ON_TRIP` are
+system-controlled and rejected by that endpoint (400). A reserved or on-trip driver
+cannot go offline (409) — the trip would be left with nobody driving it.
+
+### Internal dispatch API (`/internal/v1/dispatch/assignments`)
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/internal/v1/dispatch/assignments` | reserve the nearest available driver for a trip |
+| GET | `/{tripId}` | current assignment |
+| POST | `/{tripId}/accept` | driver takes the trip: `RESERVED → ON_TRIP`, `ASSIGNED → ACCEPTED` |
+| POST | `/{tripId}/cancel` | release an `ASSIGNED` reservation: driver back to `AVAILABLE` |
+| POST | `/{tripId}/complete` | finish an `ACCEPTED` trip: driver back to `AVAILABLE` |
+
+```bash
+curl -i -X POST http://localhost:8081/internal/v1/dispatch/assignments \
+  -H 'Content-Type: application/json' \
+  -d '{"tripId":"22222222-2222-4222-8222-222222222222",
+       "pickupLatitude":25.08,"pickupLongitude":55.14,"radiusKm":5}'
+```
+
+| Situation | Result |
+|---|---|
+| driver reserved | **201** with the assignment (driver, distance, `Location`) |
+| same trip requested again, same details | **200** with the original assignment, `X-Assignment-Replayed: true` |
+| same trip, different pickup/radius | **409** `ASSIGNMENT_CONFLICT` |
+| no candidate could be reserved | **409** `NO_DRIVER_AVAILABLE` (states how many were tried) |
+
+Assignment errors use the same `ApiError` shape as the Trip Service. Full schema,
+the geohash index design and the transaction diagram are in
+`docs/ARCHITECTURE.md` §11.
+
+### Dispatch error codes
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_FAILED` / `INVALID_PAYLOAD` / `INVALID_PARAMETER` | malformed request |
+| 400 | `INVALID_REQUEST` | valid shape, invalid request (radius too large, no position to go online) |
+| 404 | `DRIVER_NOT_FOUND` / `ASSIGNMENT_NOT_FOUND` | unknown id |
+| 409 | `DRIVER_ALREADY_EXISTS` | id already registered |
+| 409 | `INVALID_DRIVER_STATE` | e.g. going offline while reserved |
+| 409 | `INVALID_ASSIGNMENT_STATE` | lifecycle does not allow the transition |
+| 409 | `ASSIGNMENT_CONFLICT` | trip already assigned from a different request |
+| 409 | `NO_DRIVER_AVAILABLE` | no candidate could be reserved |
+| 409 | `CONCURRENT_UPDATE` | repeated optimistic write failure; retry |
+
+---
+
 ## Running the tests
 
 ```bash
@@ -385,6 +506,63 @@ Flyway history, UTC storage checked against the database's own `now()`, and the
 Test reports land in `trip-service/target/surefire-reports` (unit) and
 `trip-service/target/failsafe-reports` (integration).
 
+### Dispatch Service suite
+
+```bash
+# Unit tests only: no DynamoDB needed.
+docker run --rm \
+  -v "$PWD/dispatch-service:/workspace" -w /workspace \
+  -v raahi_maven-repository:/root/.m2 \
+  maven:3.9.9-eclipse-temurin-8 mvn -B test
+
+# Unit + integration tests, against DynamoDB Local (the profile starts it).
+docker compose --profile test run --rm dispatch-tests
+```
+
+```
+docker compose --profile test run --rm dispatch-tests   -> BUILD SUCCESS
+
+com.raahi.dispatch.api.DispatchControllerTest          8 tests   0 failures
+com.raahi.dispatch.api.DriverControllerTest           12 tests   0 failures
+com.raahi.dispatch.domain.AssignmentStatusTest        15 tests   0 failures
+com.raahi.dispatch.domain.DriverTest                  16 tests   0 failures
+com.raahi.dispatch.domain.GeoGridTest                  6 tests   0 failures
+com.raahi.dispatch.domain.GeoTest                     11 tests   0 failures
+com.raahi.dispatch.domain.GeohashTest                 10 tests   0 failures
+com.raahi.dispatch.service.DispatchServiceTest        20 tests   0 failures
+com.raahi.dispatch.service.DriverServiceTest          14 tests   0 failures
+com.raahi.dispatch.service.NearbyDriverServiceTest     9 tests   0 failures
+com.raahi.dispatch.service.RequestFingerprintTest      8 tests   0 failures
+                                                    ---------
+                                                     129 tests   0 failures / 0 errors / 0 skipped   (surefire)
+
+com.raahi.dispatch.integration.DispatchAssignmentIT   16 tests   0 failures / 0 errors / 0 skipped
+com.raahi.dispatch.integration.DispatchConcurrencyIT   4 tests   0 failures / 0 errors / 0 skipped
+com.raahi.dispatch.integration.DriverApiIT            10 tests   0 failures / 0 errors / 0 skipped
+com.raahi.dispatch.integration.DriverTransitionRaceIT  5 tests   0 failures / 0 errors / 0 skipped
+com.raahi.dispatch.integration.LifecycleContentionIT   4 tests   0 failures / 0 errors / 0 skipped
+com.raahi.dispatch.integration.NearbySearchIT         10 tests   0 failures / 0 errors / 0 skipped
+                                                    ---------
+                                                      49 tests   0 failures / 0 errors / 0 skipped   (failsafe)
+```
+
+The integration tests run the real application against DynamoDB Local over HTTP:
+real table and index creation, real conditional writes, real transactions. Each
+test empties the test-scoped tables first, so a run is repeatable and never
+touches a running service's data. `DispatchConcurrencyIT` releases eight
+requests from a latch at the same instant — one driver with eight competing
+trips, one driver with eight duplicate requests, and two drivers with two trips —
+and asserts the persisted outcome, which is what makes the guarantee real rather
+than a mock.
+
+`DriverTransitionRaceIT` forces the four orders of a location update against a
+cancel and a completion (stale snapshot held across the competing write, then
+the transition submitted), and asserts the persisted revision, coordinates,
+`geoCell`, `availabilityKey`, assignment status and the nearby-search result.
+`LifecycleContentionIT` covers accept racing cancel, concurrent accepts and four
+concurrent completions, asserting mutual exclusion and exactly one revision
+increment.
+
 ---
 
 ## Configuration
@@ -415,17 +593,27 @@ Spring Boot's own overrides work too, e.g. `SPRING_DATASOURCE_URL`,
 
 ```
 .
-├── docker-compose.yml            # postgres, dynamodb, elasticmq, trip-service, trip-tests
+├── docker-compose.yml            # postgres, dynamodb, elasticmq, trip-service,
+│                                 # dispatch-service, trip-tests, dispatch-tests
 ├── .env.example                  # every configurable value, documented
 ├── README.md / AGENTS.md
 ├── docs/
 │   ├── ARCHITECTURE.md           # design decisions and rationale
-│   └── ROADMAP.md                # milestones 2–4
+│   └── ROADMAP.md                # milestones 3–4
 ├── docker/
 │   ├── postgres/init/            # creates raahi_test on first boot
 │   └── elasticmq/elasticmq.conf  # queues + DLQs
-├── postman/Raahi-Trip-Service.postman_collection.json
-├── scripts/smoke-test.sh
+├── postman/
+│   ├── Raahi-Trip-Service.postman_collection.json
+│   └── Raahi-Dispatch-Service.postman_collection.json
+├── scripts/smoke-test.sh         # Trip Service + Dispatch Service
+├── dispatch-service/
+│   ├── Dockerfile                # multi-stage: Maven build → Java 8 JRE runtime
+│   ├── pom.xml
+│   └── src
+│       ├── main/java/com/raahi/dispatch/{api,config,domain,repository,service}
+│       ├── main/resources/application.yml
+│       └── test/java/com/raahi/dispatch/{domain,service,api,integration}
 └── trip-service/
     ├── Dockerfile                # multi-stage: Maven build → Java 8 JRE runtime
     ├── pom.xml

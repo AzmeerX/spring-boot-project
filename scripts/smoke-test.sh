@@ -2,16 +2,34 @@
 # ---------------------------------------------------------------------------
 # Raahi API smoke test.
 #
-# Exercises the three Milestone 1 endpoints against a running stack and prints
-# each request/response pair. Exits non-zero on the first unexpected status.
+# Exercises the Milestone 1 endpoints (Trip Service, port 8080) and the
+# Milestone 2 endpoints (Dispatch Service, port 8081) against a running stack
+# and prints each request/response pair. Exits non-zero on the first unexpected
+# status.
 #
 #   docker compose up --build -d
 #   ./scripts/smoke-test.sh
+#
+# Set SKIP_DISPATCH=1 to check only the Trip Service (e.g. when the stack was
+# started with `docker compose up trip-service`).
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://localhost:8080}"
+DISPATCH_URL="${DISPATCH_URL:-http://localhost:8081}"
 RIDER_ID="${RIDER_ID:-3f0c8f4e-24b0-4a4e-9f2a-4b1c9d7e5a11}"
+
+# Every dispatch check creates its own driver and trip, so a rerun never collides
+# with data left behind by a previous run.
+uuid() {
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    cat /proc/sys/kernel/random/uuid
+  else
+    printf '%08x-%04x-4%03x-a%03x-%012x\n' \
+      "$RANDOM" "$RANDOM" "$((RANDOM % 4096))" "$((RANDOM % 4096))" \
+      "$((RANDOM * 32768 + RANDOM))"
+  fi
+}
 
 pass() { printf '  [PASS] %s\n' "$1"; }
 fail() { printf '  [FAIL] %s\n' "$1"; exit 1; }
@@ -86,6 +104,157 @@ echo "7) Unknown trip must be 404"
 status_code="$(curl -sS -o /dev/null -w '%{http_code}' "${BASE_URL}/api/v1/trips/00000000-0000-0000-0000-000000000000")"
 show "GET /api/v1/trips/{unknown}" "HTTP ${status_code}"
 [ "$status_code" = "404" ] && pass "404 Not Found as expected" || fail "expected 404, got ${status_code}"
+
+# ---------------------------------------------------------------------------
+# Milestone 2 — Dispatch Service (port 8081).
+#
+# Each run registers its own driver at a random point inside the UAE, far from
+# any data left behind by earlier runs, and walks the whole assignment
+# lifecycle: reserve -> replay -> conflict -> cancel -> dispatchable again.
+# ---------------------------------------------------------------------------
+if [ "${SKIP_DISPATCH:-0}" = "1" ]; then
+  echo
+  echo "8) Dispatch Service — SKIPPED (SKIP_DISPATCH=1)"
+else
+  SMOKE_LAT="$(awk -v r="${RANDOM}" 'BEGIN { printf "%.6f", 24.0 + (r / 32768) * 0.4 }')"
+  SMOKE_LON="$(awk -v r="${RANDOM}" 'BEGIN { printf "%.6f", 54.0 + (r / 32768) * 0.4 }')"
+  D_DRIVER_ID="$(uuid)"
+  TRIP_ID="$(uuid)"
+
+  # -------------------------------------------------------------------------
+  echo
+  echo "8) Dispatch health check"
+  dispatch_health="$(curl -fsS "${DISPATCH_URL}/actuator/health")"
+  show "GET ${DISPATCH_URL}/actuator/health" "$dispatch_health"
+  echo "$dispatch_health" | grep -q '"status":"UP"' && pass "dispatch health is UP" || fail "dispatch health is not UP"
+
+  # -------------------------------------------------------------------------
+  echo
+  echo "9) Register an AVAILABLE driver at ${SMOKE_LAT}, ${SMOKE_LON}"
+  driver_body='{
+        "driverId": "'"${D_DRIVER_ID}"'",
+        "name": "Smoke Driver",
+        "vehicle": {"type": "SEDAN", "model": "Toyota Camry",
+                    "plateNumber": "SMOKE-'"${RANDOM}"'", "color": "White"},
+        "latitude": '"${SMOKE_LAT}"',
+        "longitude": '"${SMOKE_LON}"',
+        "status": "AVAILABLE"
+      }'
+  registered="$(curl -sS -D "$headers" -X POST "${DISPATCH_URL}/api/v1/drivers" \
+    -H 'Content-Type: application/json' -d "$driver_body")"
+  show "POST ${DISPATCH_URL}/api/v1/drivers" "$registered"
+  grep -qi '^HTTP/.* 201' "$headers" && pass "201 Created" || fail "expected 201"
+  echo "$registered" | grep -q "\"driverId\":\"${D_DRIVER_ID}\"" \
+    && pass "driver ${D_DRIVER_ID}" || fail "driver id missing from response"
+
+  # -------------------------------------------------------------------------
+  echo
+  echo "10) Nearby search finds that driver, nearest first"
+  nearby="$(curl -fsS "${DISPATCH_URL}/api/v1/drivers/nearby?latitude=${SMOKE_LAT}&longitude=${SMOKE_LON}&radiusKm=2")"
+  show "GET ${DISPATCH_URL}/api/v1/drivers/nearby (2 km)" "$nearby"
+  nearest="$(printf '%s' "$nearby" | sed -n 's/^\[{"driverId":"\([^"]*\)".*/\1/p')"
+  [ "$nearest" = "$D_DRIVER_ID" ] \
+    && pass "nearest driver is the one just registered" \
+    || fail "unexpected nearest driver: ${nearest:-none}"
+
+  # -------------------------------------------------------------------------
+  echo
+  echo "11) Reserve the driver for a trip"
+  assignment_body='{
+        "tripId": "'"${TRIP_ID}"'",
+        "pickupLatitude": '"${SMOKE_LAT}"',
+        "pickupLongitude": '"${SMOKE_LON}"',
+        "radiusKm": 2
+      }'
+  assigned="$(curl -sS -D "$headers" -X POST "${DISPATCH_URL}/internal/v1/dispatch/assignments" \
+    -H 'Content-Type: application/json' -d "$assignment_body")"
+  show "POST ${DISPATCH_URL}/internal/v1/dispatch/assignments" "$assigned"
+  grep -qi '^HTTP/.* 201' "$headers" && pass "201 Created" || fail "expected 201"
+  echo "$assigned" | grep -q "\"driverId\":\"${D_DRIVER_ID}\"" \
+    && pass "reserved the expected driver" || fail "wrong driver in assignment"
+  echo "$assigned" | grep -q '"status":"ASSIGNED"' \
+    && pass "assignment status is ASSIGNED" || fail "unexpected assignment status"
+
+  # -------------------------------------------------------------------------
+  echo
+  echo "12) The same request again is replayed, not duplicated (200 + header)"
+  replayed="$(curl -sS -D "$headers" -X POST "${DISPATCH_URL}/internal/v1/dispatch/assignments" \
+    -H 'Content-Type: application/json' -d "$assignment_body")"
+  show "POST .../assignments (identical request)" "$replayed"
+  grep -qi '^HTTP/.* 200' "$headers" && pass "200 OK" || fail "expected 200"
+  grep -qi '^x-assignment-replayed: true' "$headers" \
+    && pass "X-Assignment-Replayed: true" || fail "replay header missing"
+  echo "$replayed" | grep -q "\"driverId\":\"${D_DRIVER_ID}\"" \
+    && pass "same driver returned" || fail "replay returned a different driver"
+
+  # -------------------------------------------------------------------------
+  echo
+  echo "13) A different pickup for the same trip must conflict (409)"
+  other_lat="$(awk -v lat="${SMOKE_LAT}" 'BEGIN { printf "%.6f", lat + 0.05 }')"
+  conflict_body="$(mktemp)"
+  conflict_code="$(curl -sS -o "$conflict_body" -w '%{http_code}' \
+    -X POST "${DISPATCH_URL}/internal/v1/dispatch/assignments" \
+    -H 'Content-Type: application/json' \
+    -d '{"tripId": "'"${TRIP_ID}"'", "pickupLatitude": '"${other_lat}"',
+         "pickupLongitude": '"${SMOKE_LON}"', "radiusKm": 2}')"
+  show "POST .../assignments (different pickup)" "$(cat "$conflict_body")"
+  [ "$conflict_code" = "409" ] && pass "409 Conflict as expected" || fail "expected 409, got ${conflict_code}"
+  grep -q '"code":"ASSIGNMENT_CONFLICT"' "$conflict_body" \
+    && pass "error code is ASSIGNMENT_CONFLICT" || fail "unexpected error code"
+  rm -f "$conflict_body"
+
+  # -------------------------------------------------------------------------
+  echo
+  echo "14) A reserved driver is no longer dispatchable"
+  nearby_after="$(curl -fsS "${DISPATCH_URL}/api/v1/drivers/nearby?latitude=${SMOKE_LAT}&longitude=${SMOKE_LON}&radiusKm=2")"
+  show "GET .../drivers/nearby (2 km) again" "$nearby_after"
+  if printf '%s' "$nearby_after" | grep -q "\"driverId\":\"${D_DRIVER_ID}\""; then
+    fail "reserved driver is still listed as available"
+  else
+    pass "reserved driver is not returned by the search"
+  fi
+
+  # -------------------------------------------------------------------------
+  echo
+  echo "15) Retrieve the assignment"
+  assignment="$(curl -fsS "${DISPATCH_URL}/internal/v1/dispatch/assignments/${TRIP_ID}")"
+  show "GET .../assignments/${TRIP_ID}" "$assignment"
+  echo "$assignment" | grep -q '"status":"ASSIGNED"' \
+    && pass "assignment is ASSIGNED" || fail "unexpected assignment status"
+
+  # -------------------------------------------------------------------------
+  echo
+  echo "16) Cancel the assignment; the driver becomes dispatchable again"
+  cancelled_assignment="$(curl -fsS -X POST \
+    "${DISPATCH_URL}/internal/v1/dispatch/assignments/${TRIP_ID}/cancel")"
+  show "POST .../assignments/${TRIP_ID}/cancel" "$cancelled_assignment"
+  echo "$cancelled_assignment" | grep -q '"status":"CANCELLED"' \
+    && pass "assignment is CANCELLED" || fail "assignment not cancelled"
+  nearby_released="$(curl -fsS "${DISPATCH_URL}/api/v1/drivers/nearby?latitude=${SMOKE_LAT}&longitude=${SMOKE_LON}&radiusKm=2")"
+  show "GET .../drivers/nearby (2 km) after cancel" "$nearby_released"
+  printf '%s' "$nearby_released" | grep -q "\"driverId\":\"${D_DRIVER_ID}\"" \
+    && pass "released driver is dispatchable again" || fail "released driver is still hidden"
+
+  # -------------------------------------------------------------------------
+  echo
+  echo "17) A radius beyond the configured maximum must be rejected (400)"
+  status_code="$(curl -sS -o /dev/null -w '%{http_code}' \
+    "${DISPATCH_URL}/api/v1/drivers/nearby?latitude=${SMOKE_LAT}&longitude=${SMOKE_LON}&radiusKm=50")"
+  show "GET .../drivers/nearby (50 km)" "HTTP ${status_code}"
+  [ "$status_code" = "400" ] && pass "400 Bad Request as expected" || fail "expected 400, got ${status_code}"
+
+  # -------------------------------------------------------------------------
+  echo
+  echo "18) Unknown driver must be 404"
+  status_code="$(curl -sS -o /dev/null -w '%{http_code}' \
+    "${DISPATCH_URL}/api/v1/drivers/00000000-0000-0000-0000-000000000000")"
+  show "GET /api/v1/drivers/{unknown}" "HTTP ${status_code}"
+  [ "$status_code" = "404" ] && pass "404 Not Found as expected" || fail "expected 404, got ${status_code}"
+
+  # Leave the fleet as we found it: the driver goes offline again.
+  curl -fsS -o /dev/null -X PUT "${DISPATCH_URL}/api/v1/drivers/${D_DRIVER_ID}/availability" \
+    -H 'Content-Type: application/json' -d '{"status":"OFFLINE"}'
+fi
 
 rm -f "$headers"
 printf '\nAll smoke checks passed.\n'

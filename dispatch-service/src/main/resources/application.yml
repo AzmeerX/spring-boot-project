@@ -1,0 +1,67 @@
+server:
+  port: ${SERVER_PORT:8081}
+  shutdown: graceful
+  error:
+    include-message: never
+    include-stacktrace: never
+
+spring:
+  application:
+    name: dispatch-service
+
+  jackson:
+    default-property-inclusion: non_null
+    serialization:
+      write-dates-as-timestamps: false
+    deserialization:
+      fail-on-unknown-properties: true
+
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+  info:
+    env:
+      enabled: true
+
+info:
+  app:
+    name: Raahi Dispatch Service
+    version: 1.0.0
+    milestone: M2
+
+raahi:
+  dispatch:
+    dynamodb:
+      # Always a local endpoint. There is no code path that talks to real AWS.
+      endpoint: ${RAAHI_DYNAMODB_ENDPOINT:http://localhost:8000}
+      region: ${AWS_REGION:us-east-1}
+      access-key: ${AWS_ACCESS_KEY_ID:local}
+      secret-key: ${AWS_SECRET_ACCESS_KEY:local}
+      drivers-table: ${DISPATCH_DRIVERS_TABLE:raahi-drivers}
+      assignments-table: ${DISPATCH_ASSIGNMENTS_TABLE:raahi-assignments}
+      table-ready-timeout: ${DISPATCH_TABLE_READY_TIMEOUT:60s}
+    search:
+      default-radius-km: ${DISPATCH_DEFAULT_RADIUS_KM:5}
+      # Hard ceiling. A radius above this is rejected, never silently shrunk.
+      max-radius-km: ${DISPATCH_MAX_RADIUS_KM:10}
+      # A position older than this is not used for dispatch.
+      stale-location-after: ${DISPATCH_STALE_LOCATION_AFTER:5m}
+      # Geohash precision 5 = ~4.9 km x 4.9 km cells (index key AND query use it).
+      cell-precision: ${DISPATCH_CELL_PRECISION:5}
+      max-cells-per-search: ${DISPATCH_MAX_CELLS:64}
+
+logging:
+  level:
+    root: INFO
+    com.raahi.dispatch: INFO
+    software.amazon.awssdk: WARN

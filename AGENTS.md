@@ -13,7 +13,7 @@ engineering role. It is being built **incrementally, one service per milestone**
 | Milestone | Service | State |
 |---|---|---|
 | M1 | Trip Service + local infrastructure | implemented |
-| M2 | Dispatch Service | not started |
+| M2 | Dispatch Service | implemented and hardened |
 | M3 | Payment Service | not started |
 | M4 | Hardening (auth, idempotency, observability) | not started |
 
@@ -53,7 +53,7 @@ Hard rules:
 The host has no Java, so all builds run in Docker.
 
 ```bash
-# Start the stack (postgres, dynamodb, elasticmq, trip-service)
+# Start the stack (postgres, dynamodb, elasticmq, trip-service, dispatch-service)
 docker compose up --build
 
 # Detached
@@ -65,14 +65,27 @@ MSYS_NO_PATHCONV=1 docker run --rm \
   -v raahi_maven-repository:/root/.m2 -w /workspace \
   maven:3.9.9-eclipse-temurin-8 mvn -B test
 
+# Dispatch Service unit tests: same command, dispatch-service as the mount.
+# 129 tests, no DynamoDB needed.
+MSYS_NO_PATHCONV=1 docker run --rm \
+  -v "C:/Users/user/Desktop/java_project/dispatch-service:/workspace" \
+  -v raahi_maven-repository:/root/.m2 -w /workspace \
+  maven:3.9.9-eclipse-temurin-8 mvn -B test
+
 # Unit + integration tests (needs PostgreSQL from the compose stack)
 docker compose --profile test run --rm trip-tests
 
-# API smoke test against the running stack
+# Dispatch unit + integration tests (needs DynamoDB Local; the profile starts it).
+# Uses its own table names, so it never touches a running service's data.
+docker compose --profile test run --rm dispatch-tests
+
+# API smoke test against the running stack (Trip + Dispatch; SKIP_DISPATCH=1
+# checks only the Trip Service)
 ./scripts/smoke-test.sh
 
 # Logs / status / teardown
 docker compose logs -f trip-service
+docker compose logs -f dispatch-service
 docker compose ps
 docker compose down            # keep volumes
 docker compose down -v         # wipe data (also deletes the test database)
