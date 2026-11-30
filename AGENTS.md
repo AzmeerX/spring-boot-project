@@ -14,7 +14,7 @@ engineering role. It is being built **incrementally, one service per milestone**
 |---|---|---|
 | M1 | Trip Service + local infrastructure | implemented |
 | M2 | Dispatch Service | implemented and hardened |
-| M3 | Payment Service | not started |
+| M3 | Payment Service | implemented |
 | M4 | Hardening (auth, idempotency, observability) | not started |
 
 `docs/ROADMAP.md` holds the detail. **Do not build ahead of the current
@@ -78,6 +78,9 @@ docker compose --profile test run --rm trip-tests
 # Dispatch unit + integration tests (needs DynamoDB Local; the profile starts it).
 # Uses its own table names, so it never touches a running service's data.
 docker compose --profile test run --rm dispatch-tests
+
+# Payment unit + integration tests
+docker compose --profile test run --rm payment-tests
 
 # API smoke test against the running stack (Trip + Dispatch; SKIP_DISPATCH=1
 # checks only the Trip Service)
