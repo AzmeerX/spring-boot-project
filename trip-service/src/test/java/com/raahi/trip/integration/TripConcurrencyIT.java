@@ -46,7 +46,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * waits until PostgreSQL reports that waiter before releasing the lock. There is
  * no sleep and no assumption about thread speed.</p>
  */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "raahi.messaging.publisher-delay-ms=3600000",
+        "raahi.messaging.consumer-delay-ms=3600000",
+        "raahi.messaging.publisher-initial-delay-ms=3600000",
+        "raahi.messaging.consumer-initial-delay-ms=3600000"})
 class TripConcurrencyIT {
 
     private static final UUID RIDER_ID = UUID.fromString("3f0c8f4e-24b0-4a4e-9f2a-4b1c9d7e5a11");

@@ -1,5 +1,7 @@
 package com.raahi.dispatch.service;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.raahi.dispatch.domain.Assignment;
 import com.raahi.dispatch.domain.AssignmentStatus;
 import com.raahi.dispatch.domain.Driver;
@@ -7,6 +9,10 @@ import com.raahi.dispatch.domain.DriverCandidate;
 import com.raahi.dispatch.domain.DriverStatus;
 import com.raahi.dispatch.domain.Geo;
 import com.raahi.dispatch.domain.GeoPoint;
+import com.raahi.dispatch.messaging.EventCodec;
+import com.raahi.dispatch.messaging.EventEnvelope;
+import com.raahi.dispatch.messaging.EventTypes;
+import com.raahi.dispatch.repository.OutboxMessage;
 import com.raahi.dispatch.domain.exception.AssignmentConflictException;
 import com.raahi.dispatch.domain.exception.AssignmentNotFoundException;
 import com.raahi.dispatch.domain.exception.ConcurrentUpdateException;
@@ -58,15 +64,21 @@ public class DispatchService {
     private final AssignmentRepository assignments;
     private final DriverRepository drivers;
     private final NearbyDriverService nearby;
+    private final EventCodec eventCodec;
+    private final ObjectMapper objectMapper;
     private final Clock clock;
 
     public DispatchService(AssignmentRepository assignments,
                            DriverRepository drivers,
                            NearbyDriverService nearby,
+                           EventCodec eventCodec,
+                           ObjectMapper objectMapper,
                            Clock clock) {
         this.assignments = assignments;
         this.drivers = drivers;
         this.nearby = nearby;
+        this.eventCodec = eventCodec;
+        this.objectMapper = objectMapper;
         this.clock = clock;
     }
 
@@ -110,6 +122,108 @@ public class DispatchService {
         }
 
         throw new NoDriverAvailableException(radiusKm, considered);
+    }
+
+    /**
+     * Assigns a driver in response to a TripRequested event.
+     *
+     * <p>The assignment, the inbox record and the DriverAssigned outbox event are
+     * one DynamoDB transaction. A crash before commit leaves nothing behind and
+     * the SQS message is redelivered; a crash after commit but before the delete
+     * merely redelivers an event the inbox already holds.</p>
+     */
+    public DispatchWorkflowOutcome assignForEvent(UUID tripId,
+                                                  GeoPoint pickup,
+                                                  BigDecimal requestedRadiusKm,
+                                                  String eventId,
+                                                  String correlationId,
+                                                  Instant occurredAt) {
+        if (assignments.inboxContains(eventId)) {
+            return DispatchWorkflowOutcome.DUPLICATE;
+        }
+
+        BigDecimal radiusKm = nearby.resolveRadius(requestedRadiusKm);
+        String fingerprint = RequestFingerprint.of(tripId, pickup, radiusKm);
+
+        Optional<Assignment> existing = assignments.findByTripId(tripId);
+        if (existing.isPresent()) {
+            assignments.recordInbox(eventId, EventTypes.TRIP_REQUESTED);
+            return DispatchWorkflowOutcome.REPLAYED;
+        }
+
+        List<DriverCandidate> candidates = nearby.findNearby(pickup, radiusKm);
+        int considered = 0;
+
+        for (DriverCandidate candidate : candidates) {
+            considered++;
+            Instant now = Instant.now(clock);
+            Driver driver = drivers.findById(candidate.getDriver().getDriverId()).orElse(null);
+            if (driver == null || driver.getStatus() != DriverStatus.AVAILABLE
+                    || driver.getActiveTripId() != null) {
+                continue;
+            }
+            driver.reserve(tripId, now);
+            Assignment assignment = Assignment.assigned(tripId, driver.getDriverId(),
+                    fingerprint, pickup, radiusKm, now);
+            OutboxMessage outbox = driverAssignedMessage(assignment, driver, correlationId, eventId, now);
+
+            ReservationOutcome outcome = assignments.tryReserve(assignment, driver, eventId, outbox);
+            if (outcome == ReservationOutcome.RESERVED) {
+                return DispatchWorkflowOutcome.ASSIGNED;
+            }
+            if (outcome == ReservationOutcome.DUPLICATE_EVENT) {
+                return DispatchWorkflowOutcome.DUPLICATE;
+            }
+            if (outcome == ReservationOutcome.TRIP_ALREADY_ASSIGNED) {
+                assignments.recordInbox(eventId, EventTypes.TRIP_REQUESTED);
+                return DispatchWorkflowOutcome.REPLAYED;
+            }
+        }
+
+        OutboxMessage unavailable = dispatchUnavailableMessage(
+                tripId, radiusKm, considered, correlationId, eventId, Instant.now(clock));
+        boolean recorded = assignments.recordUnavailable(eventId, EventTypes.TRIP_REQUESTED, unavailable);
+        return recorded ? DispatchWorkflowOutcome.UNAVAILABLE : DispatchWorkflowOutcome.DUPLICATE;
+    }
+
+    private OutboxMessage driverAssignedMessage(Assignment assignment,
+                                                Driver driver,
+                                                String correlationId,
+                                                String causationId,
+                                                Instant now) {
+        ObjectNode payload = objectMapper.createObjectNode();
+        payload.put("tripId", assignment.getTripId().toString());
+        payload.put("driverId", driver.getDriverId().toString());
+        payload.put("assignmentId", assignment.getTripId().toString());
+        payload.put("driverName", driver.getName());
+        payload.put("vehicle", driver.getVehicle().getModel()
+                + " (" + driver.getVehicle().getPlateNumber() + ")");
+        payload.put("assignmentStatus", assignment.getStatus().name());
+        payload.put("assignedAt", assignment.getAssignedAt().toString());
+
+        EventEnvelope envelope = eventCodec.event(EventTypes.DRIVER_ASSIGNED,
+                assignment.getTripId(), 2, correlationId, causationId, payload, now);
+        return new OutboxMessage(UUID.fromString(envelope.getEventId()), envelope.getEventType(),
+                assignment.getTripId(), eventCodec.encode(envelope), now);
+    }
+
+    private OutboxMessage dispatchUnavailableMessage(UUID tripId,
+                                                     BigDecimal radiusKm,
+                                                     int considered,
+                                                     String correlationId,
+                                                     String causationId,
+                                                     Instant now) {
+        ObjectNode payload = objectMapper.createObjectNode();
+        payload.put("tripId", tripId.toString());
+        payload.put("reason", "NO_DRIVER_AVAILABLE");
+        payload.put("detail", "No available driver within " + radiusKm.toPlainString() + " km");
+        payload.put("attemptedDrivers", considered);
+        payload.put("occurredAt", now.toString());
+
+        EventEnvelope envelope = eventCodec.event(EventTypes.DISPATCH_UNAVAILABLE,
+                tripId, 2, correlationId, causationId, payload, now);
+        return new OutboxMessage(UUID.fromString(envelope.getEventId()), envelope.getEventType(),
+                tripId, eventCodec.encode(envelope), now);
     }
 
     /**

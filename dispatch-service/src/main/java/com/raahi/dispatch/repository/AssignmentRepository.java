@@ -25,6 +25,35 @@ public interface AssignmentRepository {
     ReservationOutcome tryReserve(Assignment assignment, Driver driver);
 
     /**
+     * Reservation plus inbox and outbox, in one transaction.
+     *
+     * @param inboxEventId the TripRequested event id; the inbox put is
+     *                     conditional on it not existing yet
+     * @param outbox       the DriverAssigned event recorded atomically with it
+     */
+    ReservationOutcome tryReserve(Assignment assignment,
+                                  Driver driver,
+                                  String inboxEventId,
+                                  OutboxMessage outbox);
+
+    /**
+     * Records "no driver available" atomically with the consumed event.
+     *
+     * @return false when the event id was already recorded (duplicate delivery)
+     */
+    boolean recordUnavailable(String inboxEventId, String eventType, OutboxMessage outbox);
+
+    /**
+     * Records a consumed event with no other state change (the replay path: the
+     * assignment already existed).
+     *
+     * @return false when it was already recorded
+     */
+    boolean recordInbox(String eventId, String eventType);
+
+    boolean inboxContains(String eventId);
+
+    /**
      * Atomically applies a lifecycle transition to both records, guarded by the
      * states the caller read and by the driver revision.
      *

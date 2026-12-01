@@ -40,7 +40,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * rather than failing, and on the reservation, the trip and the key completion
  * committing atomically. A mocked repository would prove none of that.</p>
  */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "raahi.messaging.publisher-delay-ms=3600000",
+        "raahi.messaging.consumer-delay-ms=3600000",
+        "raahi.messaging.publisher-initial-delay-ms=3600000",
+        "raahi.messaging.consumer-initial-delay-ms=3600000"})
 class TripIdempotencyIT {
 
     private static final UUID RIDER_ID = UUID.fromString("3f0c8f4e-24b0-4a4e-9f2a-4b1c9d7e5a11");

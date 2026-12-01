@@ -7,9 +7,11 @@ import org.springframework.stereotype.Repository;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.CancellationReason;
+import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.Put;
+import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsRequest;
 import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledException;
@@ -50,11 +52,15 @@ public class DynamoDbAssignmentRepository implements AssignmentRepository {
     private final DynamoDbClient client;
     private final String assignmentsTable;
     private final String driversTable;
+    private final String outboxTable;
+    private final String inboxTable;
 
     public DynamoDbAssignmentRepository(DynamoDbClient client, DispatchProperties properties) {
         this.client = client;
         this.assignmentsTable = properties.getDynamoDb().getAssignmentsTable();
         this.driversTable = properties.getDynamoDb().getDriversTable();
+        this.outboxTable = properties.getDynamoDb().getOutboxTable();
+        this.inboxTable = properties.getDynamoDb().getInboxTable();
     }
 
     @Override
@@ -72,6 +78,14 @@ public class DynamoDbAssignmentRepository implements AssignmentRepository {
 
     @Override
     public ReservationOutcome tryReserve(Assignment assignment, Driver driver) {
+        return tryReserve(assignment, driver, null, null);
+    }
+
+    @Override
+    public ReservationOutcome tryReserve(Assignment assignment,
+                                         Driver driver,
+                                         String inboxEventId,
+                                         OutboxMessage outbox) {
         long expectedRevision = driver.getRevision();
         Map<String, AttributeValue> driverValues = new HashMap<>();
         driverValues.put(":reserved", string("RESERVED"));
@@ -102,17 +116,73 @@ public class DynamoDbAssignmentRepository implements AssignmentRepository {
                 .conditionExpression("attribute_not_exists(" + TRIP_ID + ")")
                 .build();
 
+        List<TransactWriteItem> items = new ArrayList<>();
+        items.add(TransactWriteItem.builder().update(reserveDriver).build());
+        items.add(TransactWriteItem.builder().put(createAssignment).build());
+        if (inboxEventId != null) {
+            items.add(MessagingItems.transactionItem(MessagingItems.inboxPut(
+                    inboxTable, inboxEventId, "TripRequested", java.time.Instant.now().toString())));
+        }
+        if (outbox != null) {
+            items.add(MessagingItems.transactionItem(MessagingItems.outboxPut(
+                    outboxTable, outbox, outbox.getCreatedAt().getEpochSecond())));
+        }
+
         try {
             client.transactWriteItems(TransactWriteItemsRequest.builder()
-                    .transactItems(
-                            TransactWriteItem.builder().update(reserveDriver).build(),
-                            TransactWriteItem.builder().put(createAssignment).build())
+                    .transactItems(items)
                     .build());
             driver.applyRevision(expectedRevision + 1);
             return ReservationOutcome.RESERVED;
         } catch (TransactionCanceledException cancelled) {
             return classify(cancelled);
         }
+    }
+
+    @Override
+    public boolean recordUnavailable(String inboxEventId, String eventType, OutboxMessage outbox) {
+        try {
+            client.transactWriteItems(TransactWriteItemsRequest.builder()
+                    .transactItems(
+                            MessagingItems.transactionItem(MessagingItems.inboxPut(
+                                    inboxTable, inboxEventId, eventType,
+                                    outbox.getCreatedAt().toString())),
+                            MessagingItems.transactionItem(MessagingItems.outboxPut(
+                                    outboxTable, outbox, outbox.getCreatedAt().getEpochSecond())))
+                    .build());
+            return true;
+        } catch (TransactionCanceledException cancelled) {
+            String inboxCode = codeAt(cancelled.cancellationReasons(), 0);
+            if (CONDITIONAL_CHECK_FAILED.equals(inboxCode)) {
+                return false;
+            }
+            throw cancelled;
+        }
+    }
+
+    @Override
+    public boolean recordInbox(String eventId, String eventType) {
+        try {
+            client.putItem(PutItemRequest.builder()
+                    .tableName(inboxTable)
+                    .item(MessagingItems.inboxPut(inboxTable, eventId, eventType,
+                            java.time.Instant.now().toString()).item())
+                    .conditionExpression("attribute_not_exists(eventId)")
+                    .build());
+            return true;
+        } catch (ConditionalCheckFailedException alreadyRecorded) {
+            return false;
+        }
+    }
+
+    @Override
+    public boolean inboxContains(String eventId) {
+        GetItemResponse response = client.getItem(GetItemRequest.builder()
+                .tableName(inboxTable)
+                .key(Collections.singletonMap("eventId", MessagingItems.string(eventId)))
+                .consistentRead(true)
+                .build());
+        return response.hasItem() && !response.item().isEmpty();
     }
 
     /**
@@ -127,6 +197,21 @@ public class DynamoDbAssignmentRepository implements AssignmentRepository {
 
         String driverCode = codeAt(reasons, 0);
         String assignmentCode = codeAt(reasons, 1);
+        String inboxCode = codeAt(reasons, 2);
+        String outboxCode = codeAt(reasons, 3);
+
+        // The inbox condition is checked first: a duplicate event must be
+        // acknowledged even if the assignment it would create already exists.
+        if (CONDITIONAL_CHECK_FAILED.equals(inboxCode)) {
+            return ReservationOutcome.DUPLICATE_EVENT;
+        }
+        // A conflicting outbox item means the event was already recorded but the
+        // assignment was not — an internal inconsistency. Never treat it as
+        // "driver taken" and walk on: fail loudly so the message is retried.
+        if (CONDITIONAL_CHECK_FAILED.equals(outboxCode)) {
+            throw new IllegalStateException(
+                    "Outbox event already exists for an assignment that is not committed");
+        }
 
         // If the trip row already exists, that is the more useful answer: the
         // caller can replay the winning assignment instead of hunting drivers.

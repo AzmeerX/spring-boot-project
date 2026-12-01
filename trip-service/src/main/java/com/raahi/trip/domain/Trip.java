@@ -89,6 +89,23 @@ public class Trip {
     @Column(name = "cancellation_reason", length = MAX_CANCELLATION_REASON_LENGTH)
     private String cancellationReason;
 
+    /**
+     * Projection of the dispatch outcome. The Dispatch Service owns the real
+     * assignment; Trip stores only what it needs to answer its own API.
+     */
+    @Enumerated(EnumType.STRING)
+    @Column(name = "dispatch_status", length = 16)
+    private DispatchStatus dispatchStatus;
+
+    @Column(name = "assigned_driver_id")
+    private UUID assignedDriverId;
+
+    @Column(name = "assigned_at")
+    private Instant assignedAt;
+
+    @Column(name = "dispatch_failure_reason", length = 255)
+    private String dispatchFailureReason;
+
     @Version
     @Column(name = "version", nullable = false)
     private long version;
@@ -108,6 +125,11 @@ public class Trip {
         this.fareAmount = estimate.getAmount();
         this.currency = estimate.getCurrency();
         this.status = TripStatus.REQUESTED;
+        // A freshly requested trip is, by definition, awaiting dispatch. Setting it
+        // here rather than mutating the managed entity after save() keeps creation a
+        // single INSERT: a post-insert update would bump @Version to 1 and make every
+        // later optimistic-lock check off by one.
+        this.dispatchStatus = DispatchStatus.PENDING;
         this.requestedAt = Objects.requireNonNull(now, "now");
         this.updatedAt = now;
     }
@@ -156,6 +178,68 @@ public class Trip {
 
     public boolean isCancelled() {
         return status == TripStatus.CANCELLED;
+    }
+
+    /**
+     * Applies a DriverAssigned event through the normal lifecycle: REQUESTED ->
+     * MATCHING -> DRIVER_ASSIGNED. Repeating the same assignment is a no-op so a
+     * duplicate event is harmless; an assignment for a terminal trip is rejected
+     * by the state machine rather than silently ignored.
+     */
+    public void assignDriver(UUID driverId, Instant now) {
+        Objects.requireNonNull(driverId, "driverId");
+        if (status == TripStatus.DRIVER_ASSIGNED && driverId.equals(assignedDriverId)) {
+            return;
+        }
+        if (status == TripStatus.REQUESTED) {
+            transitionTo(TripStatus.MATCHING, now);
+        }
+        transitionTo(TripStatus.DRIVER_ASSIGNED, now);
+        this.assignedDriverId = driverId;
+        this.assignedAt = Objects.requireNonNull(now, "now");
+        this.dispatchStatus = DispatchStatus.ASSIGNED;
+        this.dispatchFailureReason = null;
+    }
+
+    /**
+     * Records DispatchUnavailable without touching the lifecycle: the trip stays
+     * REQUESTED, which is what makes a later re-dispatch possible. Returns false
+     * when the trip has already moved past dispatch, in which case a late
+     * "unavailable" event must not undo a real assignment.
+     */
+    public boolean markDispatchUnavailable(String reason, Instant now) {
+        if (status != TripStatus.REQUESTED && status != TripStatus.MATCHING) {
+            return false;
+        }
+        this.dispatchStatus = DispatchStatus.UNAVAILABLE;
+        this.dispatchFailureReason = reason;
+        this.updatedAt = Objects.requireNonNull(now, "now");
+        return true;
+    }
+
+    /** Back to PENDING so a later dispatch attempt can be started. */
+    public void markDispatchPending(Instant now) {
+        if (status == TripStatus.REQUESTED || status == TripStatus.MATCHING) {
+            this.dispatchStatus = DispatchStatus.PENDING;
+            this.dispatchFailureReason = null;
+            this.updatedAt = Objects.requireNonNull(now, "now");
+        }
+    }
+
+    public DispatchStatus getDispatchStatus() {
+        return dispatchStatus;
+    }
+
+    public UUID getAssignedDriverId() {
+        return assignedDriverId;
+    }
+
+    public Instant getAssignedAt() {
+        return assignedAt;
+    }
+
+    public String getDispatchFailureReason() {
+        return dispatchFailureReason;
     }
 
     public UUID getId() {

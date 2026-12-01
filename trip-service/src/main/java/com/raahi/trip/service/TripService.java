@@ -3,8 +3,14 @@ package com.raahi.trip.service;
 import com.raahi.trip.domain.FareCalculator;
 import com.raahi.trip.domain.FareEstimate;
 import com.raahi.trip.domain.GeoPoint;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.raahi.trip.domain.Trip;
 import com.raahi.trip.domain.exception.InvalidTripRequestException;
+import com.raahi.trip.messaging.EventCodec;
+import com.raahi.trip.messaging.EventEnvelope;
+import com.raahi.trip.messaging.EventTypes;
+import com.raahi.trip.messaging.OutboxStore;
 import com.raahi.trip.domain.exception.TripNotFoundException;
 import com.raahi.trip.repository.TripRepository;
 import org.springframework.stereotype.Service;
@@ -32,15 +38,24 @@ public class TripService {
     private final TripRepository tripRepository;
     private final FareCalculator fareCalculator;
     private final IdempotencyGuard idempotencyGuard;
+    private final OutboxStore outbox;
+    private final EventCodec eventCodec;
+    private final ObjectMapper objectMapper;
     private final Clock clock;
 
     public TripService(TripRepository tripRepository,
                        FareCalculator fareCalculator,
                        IdempotencyGuard idempotencyGuard,
+                       OutboxStore outbox,
+                       EventCodec eventCodec,
+                       ObjectMapper objectMapper,
                        Clock clock) {
         this.tripRepository = tripRepository;
         this.fareCalculator = fareCalculator;
         this.idempotencyGuard = idempotencyGuard;
+        this.outbox = outbox;
+        this.eventCodec = eventCodec;
+        this.objectMapper = objectMapper;
         this.clock = clock;
     }
 
@@ -129,6 +144,50 @@ public class TripService {
 
     private Trip createTripEntity(UUID riderId, GeoPoint pickup, GeoPoint dropoff, Instant now) {
         FareEstimate estimate = fareCalculator.estimate(pickup, dropoff);
-        return tripRepository.save(Trip.request(riderId, pickup, dropoff, estimate, now));
+        // dispatchStatus starts as PENDING in the entity itself, so this insert is
+        // the only write: the outbox row below commits with it or not at all.
+        Trip trip = tripRepository.save(Trip.request(riderId, pickup, dropoff, estimate, now));
+
+        // Same transaction as the trip insert: either the trip exists and its
+        // TripRequested event is durable, or neither does. The publisher is a
+        // separate process (thread) and cannot see the row before commit.
+        ObjectNode payload = objectMapper.createObjectNode();
+        payload.put("tripId", trip.getId().toString());
+        payload.put("riderId", trip.getRiderId().toString());
+        payload.put("pickupLatitude", trip.getPickup().getLatitude());
+        payload.put("pickupLongitude", trip.getPickup().getLongitude());
+        payload.put("fareAmount", trip.getFareAmount());
+        payload.put("currency", trip.getCurrency());
+        payload.put("requestedAt", trip.getRequestedAt().toString());
+
+        EventEnvelope envelope = eventCodec.event(EventTypes.TRIP_REQUESTED, trip.getId(), 1,
+                trip.getId().toString(), null, payload, now);
+        outbox.enqueue(UUID.randomUUID(), envelope, eventCodec.encode(envelope), now);
+        return trip;
+    }
+
+    /**
+     * Applies a DriverAssigned event. Called by the consumer inside its own
+     * transaction, through the normal domain methods.
+     */
+    @Transactional
+    public Trip applyDriverAssigned(UUID tripId, UUID driverId, Instant assignedAt) {
+        Trip trip = tripRepository.findById(tripId)
+                .orElseThrow(() -> new TripNotFoundException(tripId));
+        trip.assignDriver(driverId, assignedAt);
+        return tripRepository.save(trip);
+    }
+
+    /**
+     * @return false when the trip had already moved past dispatch, in which case
+     *         the event is stale and must not undo a real assignment
+     */
+    @Transactional
+    public boolean applyDispatchUnavailable(UUID tripId, String reason, Instant now) {
+        Trip trip = tripRepository.findById(tripId)
+                .orElseThrow(() -> new TripNotFoundException(tripId));
+        boolean changed = trip.markDispatchUnavailable(reason, now);
+        tripRepository.save(trip);
+        return changed;
     }
 }

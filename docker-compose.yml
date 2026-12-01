@@ -131,6 +131,9 @@ services:
       # unused today; they mean M2 needs no infrastructure change.
       RAAHI_SQS_ENDPOINT: http://elasticmq:9324
       RAAHI_DYNAMODB_ENDPOINT: http://dynamodb:8000
+      RAAHI_EVENT_HMAC_SECRET: ${RAAHI_EVENT_HMAC_SECRET:-raahi-local-dev-event-secret-0123456789}
+      RAAHI_DISPATCH_QUEUE: ${RAAHI_DISPATCH_QUEUE:-raahi-dispatch-commands}
+      RAAHI_TRIP_QUEUE: ${RAAHI_TRIP_QUEUE:-raahi-trip-events}
       AWS_REGION: ${AWS_REGION:-us-east-1}
       AWS_ACCESS_KEY_ID: local
       AWS_SECRET_ACCESS_KEY: local
@@ -170,8 +173,14 @@ services:
       SPRING_DATASOURCE_URL: "jdbc:postgresql://postgres:5432/${POSTGRES_TEST_DB:-raahi_test}"
       SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-raahi}
       SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-raahi_local_password}
+      RAAHI_SQS_ENDPOINT: http://elasticmq:9324
+      RAAHI_EVENT_HMAC_SECRET: ${RAAHI_EVENT_HMAC_SECRET:-raahi-local-dev-event-secret-0123456789}
+      RAAHI_DISPATCH_QUEUE: ${RAAHI_TEST_DISPATCH_QUEUE:-raahi-dispatch-commands-test}
+      RAAHI_TRIP_QUEUE: ${RAAHI_TEST_TRIP_QUEUE:-raahi-trip-events-test}
     depends_on:
       postgres:
+        condition: service_healthy
+      elasticmq:
         condition: service_healthy
     # --rm is passed on the command line; the container is ephemeral by design.
     command: ["mvn", "-B", "verify"]
@@ -204,8 +213,19 @@ services:
       DISPATCH_MAX_RADIUS_KM: ${DISPATCH_MAX_RADIUS_KM:-10}
       DISPATCH_STALE_LOCATION_AFTER: ${DISPATCH_STALE_LOCATION_AFTER:-5m}
       DISPATCH_CELL_PRECISION: ${DISPATCH_CELL_PRECISION:-5}
+      # Event messaging (M4.1): same secret as the Trip Service, so the producer's
+      # signature verifies here. No default in application.yml on purpose — the
+      # service must not start unable to verify.
+      RAAHI_SQS_ENDPOINT: http://elasticmq:9324
+      RAAHI_EVENT_HMAC_SECRET: ${RAAHI_EVENT_HMAC_SECRET:-raahi-local-dev-event-secret-0123456789}
+      RAAHI_DISPATCH_QUEUE: ${RAAHI_DISPATCH_QUEUE:-raahi-dispatch-commands}
+      RAAHI_TRIP_QUEUE: ${RAAHI_TRIP_QUEUE:-raahi-trip-events}
+      DISPATCH_OUTBOX_TABLE: ${DISPATCH_OUTBOX_TABLE:-raahi-dispatch-outbox}
+      DISPATCH_INBOX_TABLE: ${DISPATCH_INBOX_TABLE:-raahi-dispatch-inbox}
     depends_on:
       dynamodb:
+        condition: service_healthy
+      elasticmq:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8081/actuator/health"]
@@ -232,13 +252,21 @@ services:
       - maven-repository:/root/.m2
     environment:
       RAAHI_DYNAMODB_ENDPOINT: http://dynamodb:8000
+      RAAHI_SQS_ENDPOINT: http://elasticmq:9324
+      RAAHI_EVENT_HMAC_SECRET: ${RAAHI_EVENT_HMAC_SECRET:-raahi-local-dev-event-secret-0123456789}
+      RAAHI_DISPATCH_QUEUE: ${RAAHI_TEST_DISPATCH_QUEUE:-raahi-dispatch-commands-test}
+      RAAHI_TRIP_QUEUE: ${RAAHI_TEST_TRIP_QUEUE:-raahi-trip-events-test}
       AWS_REGION: us-east-1
       AWS_ACCESS_KEY_ID: local
       AWS_SECRET_ACCESS_KEY: local
       DISPATCH_DRIVERS_TABLE: ${DISPATCH_TEST_DRIVERS_TABLE:-raahi-dispatch-test-drivers}
       DISPATCH_ASSIGNMENTS_TABLE: ${DISPATCH_TEST_ASSIGNMENTS_TABLE:-raahi-dispatch-test-assignments}
+      DISPATCH_OUTBOX_TABLE: ${DISPATCH_TEST_OUTBOX_TABLE:-raahi-dispatch-test-outbox}
+      DISPATCH_INBOX_TABLE: ${DISPATCH_TEST_INBOX_TABLE:-raahi-dispatch-test-inbox}
     depends_on:
       dynamodb:
+        condition: service_healthy
+      elasticmq:
         condition: service_healthy
     command: ["mvn", "-B", "verify"]
     networks:
@@ -303,6 +331,31 @@ services:
       postgres:
         condition: service_healthy
     command: ["mvn", "-B", "verify"]
+    networks:
+      - raahi
+
+  # -------------------------------------------------------------------------
+  # End-to-end workflow runner — starts no service of its own; it drives the
+  # running Trip and Dispatch containers over HTTP and lets ElasticMQ carry the
+  # events. Enabled explicitly:
+  #   docker compose --profile e2e run --rm m4-e2e-tests
+  # -------------------------------------------------------------------------
+  m4-e2e-tests:
+    image: maven:3.9.9-eclipse-temurin-8
+    profiles: ["e2e"]
+    working_dir: /workspace
+    volumes:
+      - ./trip-service:/workspace
+      - maven-repository:/root/.m2
+    environment:
+      M4_E2E_TRIP_URL: http://trip-service:8080
+      M4_E2E_DISPATCH_URL: http://dispatch-service:8081
+    depends_on:
+      trip-service:
+        condition: service_healthy
+      dispatch-service:
+        condition: service_healthy
+    command: ["mvn", "-B", "test-compile", "failsafe:integration-test", "failsafe:verify", "-Dit.test=M4EndToEndIT"]
     networks:
       - raahi
 

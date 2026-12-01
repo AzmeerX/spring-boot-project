@@ -19,5 +19,11 @@ public enum ReservationOutcome {
     TRIP_ALREADY_ASSIGNED,
 
     /** DynamoDB reported a transaction conflict or throttling: retryable. */
-    TRANSACTION_CONFLICT
+    TRANSACTION_CONFLICT,
+
+    /**
+     * The inbox condition failed: this event id was already recorded, so the
+     * assignment it would produce already exists. Acknowledge, do not retry.
+     */
+    DUPLICATE_EVENT
 }

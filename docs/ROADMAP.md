@@ -52,14 +52,12 @@ persistence beyond the estimate, no authentication, no events published yet.
   orders against DynamoDB Local (`DriverTransitionRaceIT`), plus lifecycle
   contention over HTTP (`LifecycleContentionIT`).
 
-**Deliberately deferred to milestone 4**
+**Deliberately deferred to milestone 4** (delivered in 4.1 except where noted)
 
-* Trip Service ↔ Dispatch wiring. The services are independent today: the Trip
-  Service does not call the internal dispatch API and no SQS events are published
-  (the requirement reserved SQS integration for M4). The integration point is
-  `POST /internal/v1/dispatch/assignments` with the trip id, which is already
-  idempotent per trip — exactly what an event consumer needs.
-* Service-to-service authentication for the `/internal` namespace.
+* Trip Service ↔ Dispatch wiring — **delivered in M4.1** over SQS events with an
+  outbox/inbox, instead of the synchronous `/internal` call.
+* Service-to-service authentication for the `/internal` namespace — still
+  pending (M4.2).
 
 
 ---
@@ -100,7 +98,54 @@ Goal: a completed trip produces an auditable payment.
 
 ---
 
-## Milestone 4 — Production hardening
+## Milestone 4.1 — Reliable Trip ↔ Dispatch messaging ✅ DONE
+
+Goal: a trip created over HTTP ends up `DRIVER_ASSIGNED` without the two services
+sharing storage or calling each other synchronously.
+
+**Delivered**
+
+* `V3__create_outbox_and_inbox.sql`: `trip_outbox` (one row per event, signed
+  envelope stored before sending) and `trip_inbox` (primary key `event_id`,
+  unique `(aggregate_id, aggregate_version)`), plus the dispatch projection
+  columns on `trips`.
+* Trip Service publishes `TripRequested` in the same PostgreSQL transaction as
+  the trip insert; a scheduled `OutboxPublisher` claims rows with
+  `FOR UPDATE SKIP LOCKED` and a lease, sends, then marks published. A crash
+  between send and mark republishes the identical bytes (same `eventId`).
+* Dispatch Service consumes `TripRequested`: HMAC verification, contract
+  validation, inbox check, then one `TransactWriteItems` covering the driver
+  reservation, the assignment, the dispatch inbox and the `DriverAssigned`
+  outbox item. No candidate produces `DispatchUnavailable`, also atomic.
+* `DispatchOutboxRelay` publishes `DriverAssigned` / `DispatchUnavailable` to
+  `raahi-trip-events` with the same lease-and-retry contract.
+* Trip Service consumes those events: inbox claim + state change in one
+  transaction, message deleted only after commit.
+* HMAC-SHA256 over a canonical signing string, implemented independently in both
+  services, pinned by a shared test vector (`9ed13ff2…b0f8`) that both sides
+  assert.
+* Failure taxonomy: bad signature, malformed payload, unknown schema, unknown
+  aggregate and contradicting versions are never acknowledged; they retry and are
+  dead-lettered. Duplicates and replays are acknowledged without a state change.
+* Queues (ElasticMQ, declared in `docker/elasticmq/elasticmq.conf`, each with a
+  DLQ): `raahi-dispatch-commands` + `-dlq`, `raahi-trip-events` + `-dlq`, plus
+  `-test` variants used only by the integration suites.
+* Integration tests drive real PostgreSQL, real DynamoDB Local and real
+  ElasticMQ: outbox atomicity and rollback, publish, publisher crash after send,
+  concurrent publishers, duplicate delivery, atomic dispatch transaction,
+  `DispatchUnavailable`, consumer crash before commit, consumer crash after
+  commit before delete, stale/out-of-order versions, invalid HMAC, malformed
+  payload, unknown schema, DLQ parking and redrive, and the full
+  HTTP → SQS → DynamoDB → SQS → HTTP workflow.
+
+**Known limitation:** ElasticMQ implements the dead-letter *policy* but exposes no
+redrive API, so redrive is performed explicitly in the test (read the dead
+message, re-send the corrected event, delete the DLQ entry) rather than through a
+broker-managed operation.
+
+---
+
+## Milestone 4.2 — Production hardening (pending)
 
 * **Idempotency keys** on `POST /api/v1/trips` (header + persisted key table).
 * **AuthN/AuthZ**: rider identity comes from a signed JWT instead of the body;

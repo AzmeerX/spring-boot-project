@@ -27,6 +27,11 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.raahi.trip.messaging.EventCodec;
+import com.raahi.trip.messaging.MessagingProperties;
+import com.raahi.trip.messaging.OutboxStore;
+
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -54,12 +59,19 @@ class TripServiceTest {
     @Mock
     private IdempotencyGuard idempotencyGuard;
 
+    @Mock
+    private OutboxStore outbox;
+
     private TripService tripService;
 
     @BeforeEach
     void setUp() {
         Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
-        tripService = new TripService(tripRepository, fareCalculator, idempotencyGuard, clock);
+        MessagingProperties messaging = new MessagingProperties();
+        messaging.setHmacSecret("raahi-test-secret-0123456789abcdef");
+        ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+        tripService = new TripService(tripRepository, fareCalculator, idempotencyGuard,
+                outbox, new EventCodec(mapper, messaging), mapper, clock);
     }
 
     private Trip requestedTrip() {

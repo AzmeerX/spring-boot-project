@@ -9,6 +9,13 @@ spring:
   application:
     name: trip-service
 
+  task:
+    scheduling:
+      pool:
+        # Long-poll receives and the publisher must not share one thread:
+        # a 10 s receive would otherwise delay publishing by up to 10 s.
+        size: 4
+
   datasource:
     # Every connection detail comes from the environment; application.yml only
     # supplies local-development defaults. Nothing is hardcoded in source.
@@ -76,6 +83,16 @@ info:
 # Fare model. Tune per market without touching code:
 #   amount = max(minimum-fare, base-fare + per-kilometer*km + per-minute*min)
 raahi:
+  messaging:
+    # Shared event secret. No default: the service refuses to start without it,
+    # so a deployment cannot silently sign events with an empty key.
+    hmac-secret: ${RAAHI_EVENT_HMAC_SECRET:}
+    sqs-endpoint: ${RAAHI_SQS_ENDPOINT:http://localhost:9324}
+    dispatch-queue: ${RAAHI_DISPATCH_QUEUE:raahi-dispatch-commands}
+    trip-queue: ${RAAHI_TRIP_QUEUE:raahi-trip-events}
+    enabled: ${RAAHI_MESSAGING_ENABLED:true}
+    publisher-delay-ms: ${RAAHI_OUTBOX_PUBLISHER_DELAY_MS:500}
+    consumer-delay-ms: ${RAAHI_CONSUMER_DELAY_MS:500}
   fare:
     base-fare: ${FARE_BASE_FARE:2.00}
     per-kilometer: ${FARE_PER_KILOMETER:0.75}

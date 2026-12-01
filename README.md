@@ -41,10 +41,15 @@ Infrastructure running locally:
 * **PostgreSQL 16** — system of record for Trip (`public` schema) and Payment
   (`payment` schema), persistent volume, `pg_isready` health check.
 * **DynamoDB Local** — hot/geo store for driver locations and assignments, on-disk persistence.
-* **ElasticMQ** — SQS-compatible queue with `trip-events`, `dispatch-commands`,
-  `payment-commands` and a DLQ per queue (wired in milestone 4).
+* **ElasticMQ** — SQS-compatible queues with a dead-letter queue each:
+  `raahi-dispatch-commands` (Trip → Dispatch), `raahi-trip-events`
+  (Dispatch → Trip) and `raahi-payment-commands` (reserved for 4.2).
 * **Trip, Dispatch and Payment services** — Java 8 / Spring Boot 2.7.18, built and
   run by Maven inside Docker.
+* **Reliable messaging (M4.1)** — transactional outbox + inbox on both sides,
+  HMAC-signed envelopes, at-least-once delivery with consumer-side deduplication.
+  `POST /api/v1/trips` now ends with `DRIVER_ASSIGNED` without either service
+  calling the other.
 
 ---
 
@@ -554,6 +559,53 @@ journal at commit.
 
 ---
 
+## Trip → Dispatch messaging (Milestone 4.1)
+
+Trip creation and driver assignment are two transactions in two services. They
+are connected by two SQS queues on ElasticMQ; neither service reads the other's
+storage and no synchronous HTTP call is involved.
+
+```
+POST /api/v1/trips
+  └─ one PostgreSQL transaction: trips row + trip_outbox row (TripRequested)
+       └─ outbox publisher ──> raahi-dispatch-commands
+             └─ Dispatch consumer: HMAC verify, validate, inbox check
+                  └─ one DynamoDB transaction:
+                       driver RESERVED + assignment + dispatch-inbox + dispatch-outbox
+                          └─ relay ──> raahi-trip-events (DriverAssigned)
+                                └─ Trip consumer: inbox claim + trip DRIVER_ASSIGNED
+```
+
+`DispatchUnavailable` takes the same return path when no driver can be reserved;
+the trip stays `REQUESTED` with `dispatchStatus=UNAVAILABLE`.
+
+What makes it reliable:
+
+* **Outbox** — the event row is written in the same transaction as the state
+  change, then a poller moves it to the queue. `trip_outbox` claims work with
+  `FOR UPDATE SKIP LOCKED` plus a lease, so a crashed publisher's rows are picked
+  up again and the *same* `eventId` and bytes are re-sent.
+* **Inbox** — `trip_inbox.event_id` is a primary key and
+  `(aggregate_id, aggregate_version)` is unique; the DynamoDB inbox item is
+  written inside the assignment transaction with `attribute_not_exists`. A
+  duplicate applies nothing, a stale version cannot be applied twice.
+* **Order of acknowledgement** — a consumer deletes the message only after its
+  database transaction commits. A crash in between merely causes a redelivery
+  that the inbox reduces to a no-op.
+* **Signing** — HMAC-SHA256 over a canonical byte string (sorted-key JSON payload
+  plus fixed envelope fields). Both services implement it independently and both
+  assert the same published vector, so canonicalisation drift fails a test.
+
+Event shapes, the signing algorithm and the failure taxonomy are specified in
+[`docs/EVENT_CONTRACTS.md`](docs/EVENT_CONTRACTS.md); the design rationale is in
+[`docs/ARCHITECTURE.md` §13](docs/ARCHITECTURE.md).
+
+Useful knobs: `RAAHI_EVENT_HMAC_SECRET` (min 32 chars, required),
+`RAAHI_DISPATCH_QUEUE`, `RAAHI_TRIP_QUEUE`, `RAAHI_MESSAGING_ENABLED`, and the
+`*-delay-ms` / `*-initial-delay-ms` scheduler intervals.
+
+---
+
 ## Running the tests
 
 ```bash
@@ -586,16 +638,27 @@ leaks the JVM zone fails instead of passing by accident in a UTC container.
 ```
 docker compose --profile test run --rm trip-tests      -> BUILD SUCCESS
 
-com.raahi.trip.api.TripControllerTest         14 tests   0 failures
+com.raahi.trip.api.TripControllerTest         19 tests   0 failures
 com.raahi.trip.domain.FareCalculatorTest       6 tests   0 failures
 com.raahi.trip.domain.HaversineTest           10 tests   0 failures
 com.raahi.trip.domain.TripStatusTest          14 tests   0 failures
 com.raahi.trip.domain.TripTest                10 tests   0 failures
-com.raahi.trip.service.TripServiceTest         9 tests   0 failures
+com.raahi.trip.messaging.EventSignatureTest    7 tests   0 failures
+com.raahi.trip.messaging.SignatureVectorTest   1 tests   0 failures
+com.raahi.trip.service.IdempotencyGuardTest    8 tests   0 failures
+com.raahi.trip.service.RequestFingerprintTest  7 tests   0 failures
+com.raahi.trip.service.TripServiceTest        16 tests   0 failures
                                             ---------
-                                              63 tests   0 failures / 0 errors / 0 skipped   (surefire)
+                                              98 tests   0 failures / 0 errors / 0 skipped   (surefire)
 
-com.raahi.trip.integration.TripApiIT          11 tests   0 failures / 0 errors / 0 skipped   (failsafe)
+com.raahi.trip.integration.TripApiIT          11 tests   0 failures / 0 errors / 0 skipped
+com.raahi.trip.integration.TripConcurrencyIT   2 tests   0 failures / 0 errors / 0 skipped
+com.raahi.trip.integration.TripEventConsumerIT 12 tests  0 failures / 0 errors / 0 skipped
+com.raahi.trip.integration.TripIdempotencyIT   7 tests   0 failures / 0 errors / 0 skipped
+com.raahi.trip.integration.TripOutboxIT        5 tests   0 failures / 0 errors / 0 skipped
+com.raahi.trip.integration.M4EndToEndIT        1 test    skipped (needs the running stack; see below)
+                                            ---------
+                                              38 tests   0 failures / 1 skipped   (failsafe)
 ```
 
 What the integration suite actually covers, end to end: full
@@ -634,18 +697,21 @@ com.raahi.dispatch.domain.GeohashTest                 10 tests   0 failures
 com.raahi.dispatch.service.DispatchServiceTest        20 tests   0 failures
 com.raahi.dispatch.service.DriverServiceTest          14 tests   0 failures
 com.raahi.dispatch.service.NearbyDriverServiceTest     9 tests   0 failures
+com.raahi.dispatch.messaging.EventSignatureTest        7 tests   0 failures
+com.raahi.dispatch.messaging.SignatureVectorTest       1 tests   0 failures
 com.raahi.dispatch.service.RequestFingerprintTest      8 tests   0 failures
                                                     ---------
-                                                     129 tests   0 failures / 0 errors / 0 skipped   (surefire)
+                                                     137 tests   0 failures / 0 errors / 0 skipped   (surefire)
 
 com.raahi.dispatch.integration.DispatchAssignmentIT   16 tests   0 failures / 0 errors / 0 skipped
 com.raahi.dispatch.integration.DispatchConcurrencyIT   4 tests   0 failures / 0 errors / 0 skipped
+com.raahi.dispatch.integration.DispatchEventConsumerIT 6 tests  0 failures / 0 errors / 0 skipped
 com.raahi.dispatch.integration.DriverApiIT            10 tests   0 failures / 0 errors / 0 skipped
 com.raahi.dispatch.integration.DriverTransitionRaceIT  5 tests   0 failures / 0 errors / 0 skipped
 com.raahi.dispatch.integration.LifecycleContentionIT   4 tests   0 failures / 0 errors / 0 skipped
 com.raahi.dispatch.integration.NearbySearchIT         10 tests   0 failures / 0 errors / 0 skipped
                                                     ---------
-                                                      49 tests   0 failures / 0 errors / 0 skipped   (failsafe)
+                                                      55 tests   0 failures / 0 errors / 0 skipped   (failsafe)
 ```
 
 The integration tests run the real application against DynamoDB Local over HTTP:
@@ -728,7 +794,13 @@ the database outcome.
 | `PAYMENT_SERVICE_PORT` | `8082` | host port for the payment API |
 | `PAYMENT_DB_SCHEMA` | `payment` | schema owned by the Payment Service |
 | `PAYMENT_COMMISSION_RATE` | `0.15` | platform commission fraction |
-| `RAAHI_SQS_ENDPOINT` / `RAAHI_DYNAMODB_ENDPOINT` | container URLs | DynamoDB used by Dispatch; SQS wired for milestone 4 |
+| `RAAHI_SQS_ENDPOINT` / `RAAHI_DYNAMODB_ENDPOINT` | container URLs | local emulator endpoints |
+| `RAAHI_EVENT_HMAC_SECRET` | dev placeholder (39 chars) | HMAC-SHA256 key shared by Trip and Dispatch; **required**, min 32 chars, service refuses to start without it |
+| `RAAHI_DISPATCH_QUEUE` / `RAAHI_TRIP_QUEUE` | `raahi-dispatch-commands` / `raahi-trip-events` | queue names; the test runners use the `-test` variants |
+| `RAAHI_MESSAGING_ENABLED` | `true` | disables publishers/consumers without removing the beans |
+| `DISPATCH_OUTBOX_TABLE` / `DISPATCH_INBOX_TABLE` | `raahi-dispatch-outbox` / `raahi-dispatch-inbox` | DynamoDB inbox/outbox tables |
+| `RAAHI_PUBLISHER_DELAY_MS` / `RAAHI_CONSUMER_DELAY_MS` | `500` | scheduler intervals |
+| `RAAHI_*_INITIAL_DELAY_MS` | `0` | first-tick delay; the integration suites set it far out so only explicit polls run |
 
 Spring Boot's own overrides work too, e.g. `SPRING_DATASOURCE_URL`,
 `SPRING_PROFILES_ACTIVE`.
@@ -825,10 +897,13 @@ Spring Boot's own overrides work too, e.g. `SPRING_DATASOURCE_URL`,
 ## Known limitations
 
 * **No authentication/authorisation.** `riderId` is taken from the request body
-  and the payment API is open; milestone 4 replaces that with a JWT subject.
-* **No cross-service wiring yet.** Trip does not call Dispatch or Payment, and
-  no events are published; the queues and DynamoDB are running and unused by the
-  Trip Service. That is milestone 4.
+  and the payment API is open; milestone 4.2 replaces that with a JWT subject.
+* **Messaging is Trip ↔ Dispatch only.** Payment still owns no events, so a
+  completed trip does not yet produce a payment. That wiring is milestone 4.2.
+* **ElasticMQ has no redrive API.** It implements the dead-letter policy
+  (`maxReceiveCount` → `<queue>-dlq`) but not the AWS `StartMessageMoveTask`
+  equivalent, so a redrive is an explicit operator action in the test rather
+  than a broker-managed bulk move.
 * **Fare is an estimate only**: straight-line distance, no traffic, surge,
   tolls, waiting charges or cancellation fees.
 * **No pagination/list endpoints** (rider history is deferred to milestone 4).
@@ -856,9 +931,10 @@ Spring Boot's own overrides work too, e.g. `SPRING_DATASOURCE_URL`,
 
 ## Next milestone
 
-**Milestone 4 — production hardening**: authentication on the payment and
-dispatch APIs, Trip → Dispatch → Payment wiring over SQS (outbox), provider
-webhooks, settlement reconciliation, and observability (metrics, traces,
-structured logs) across all three services.
+**Milestone 4.2 — production hardening (pending)**: authentication on the payment
+and dispatch APIs, Trip → Payment wiring over SQS (completing the event
+backbone), provider webhooks, settlement reconciliation, and observability
+(metrics, traces, structured logs) across all three services.
 
-See `docs/ROADMAP.md` for the full plan.
+See `docs/ROADMAP.md` for the full plan. M4.1 (reliable Trip ↔ Dispatch
+messaging) is complete.

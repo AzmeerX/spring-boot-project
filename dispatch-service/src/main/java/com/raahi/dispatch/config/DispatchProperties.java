@@ -54,6 +54,12 @@ public class DispatchProperties {
         @NotBlank
         private String assignmentsTable = "raahi-assignments";
 
+        @NotBlank
+        private String outboxTable = "raahi-dispatch-outbox";
+
+        @NotBlank
+        private String inboxTable = "raahi-dispatch-inbox";
+
         /** How long to wait for a freshly created table/index to become ACTIVE. */
         @NotNull
         private Duration tableReadyTimeout = Duration.ofSeconds(60);
@@ -104,6 +110,22 @@ public class DispatchProperties {
 
         public void setAssignmentsTable(String assignmentsTable) {
             this.assignmentsTable = assignmentsTable;
+        }
+
+        public String getOutboxTable() {
+            return outboxTable;
+        }
+
+        public void setOutboxTable(String outboxTable) {
+            this.outboxTable = outboxTable;
+        }
+
+        public String getInboxTable() {
+            return inboxTable;
+        }
+
+        public void setInboxTable(String inboxTable) {
+            this.inboxTable = inboxTable;
         }
 
         public Duration getTableReadyTimeout() {

@@ -61,6 +61,10 @@
         <!-- Lightweight synchronous HTTP client: no Netty, no Apache pool. -->
         <dependency>
             <groupId>software.amazon.awssdk</groupId>
+            <artifactId>sqs</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
             <artifactId>url-connection-client</artifactId>
         </dependency>
 

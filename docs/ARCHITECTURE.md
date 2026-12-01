@@ -686,3 +686,139 @@ table; the service and the controller contain no `if` on status. Illegal moves
 are 409; a provider decline is 402 with a committed `FAILED` state; an unknown
 provider outcome is 502 with the state untouched, because guessing would be
 worse than asking the client to retry.
+
+---
+
+## 13. Trip → Dispatch messaging (M4.1)
+
+The first asynchronous workflow. Trip creation and driver assignment are two
+transactions in two services, connected by two SQS queues on ElasticMQ. No
+service reads the other's storage and no synchronous HTTP call is involved.
+
+### 13.1 The flow
+
+```
+POST /api/v1/trips
+  └─ one PostgreSQL transaction: trips row + trip_outbox row (TripRequested)
+       └─ outbox publisher (scheduled) ──> raahi-dispatch-commands
+             └─ Dispatch consumer: verify HMAC, validate, inbox check
+                  └─ one DynamoDB transaction:
+                       driver -> RESERVED, assignment, dispatch-inbox, dispatch-outbox
+                          └─ relay (scheduled) ──> raahi-trip-events (DriverAssigned)
+                                └─ Trip consumer: verify, inbox, trip -> DRIVER_ASSIGNED
+```
+
+`DispatchUnavailable` takes the same return path when no candidate can be
+reserved; the trip stays `REQUESTED` with `dispatchStatus=UNAVAILABLE`, so a
+later attempt can be started without pretending the ride was assigned.
+
+### 13.2 Outbox
+
+**Trip (PostgreSQL).** `trip_outbox` is written in the same transaction as the
+trip. The publisher claims work with
+`UPDATE … WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED) RETURNING …`, which
+moves `next_attempt_at` forward by a lease. The row is invisible to other
+publishers for the lease, no lock is held over the network call, and a process
+that dies mid-send lets the lease expire: the stored envelope is retried with
+the same `eventId`. Failed sends get exponential backoff (0.5 s doubling, capped
+at 30 s) and a bounded attempt count is visible in the row.
+
+**Dispatch (DynamoDB).** The outbox item is part of the assignment transaction,
+so an assignment cannot exist without its `DriverAssigned` record, and an inbox
+record cannot be acknowledged without the assignment. The relay claims a row by
+a conditional update on `nextAttemptAt` (optimistic lease), sends, then marks
+`PUBLISHED`. Two relays cannot claim the same row; a crashed relay's row becomes
+eligible when the lease expires.
+
+### 13.3 Inbox
+
+**Trip (PostgreSQL).** `trip_inbox` has `event_id` as primary key and
+`(aggregate_id, aggregate_version)` unique. Both constraints are resolved with
+`ON CONFLICT DO NOTHING` inside the same transaction as the state change, so the
+same message twice, or a stale version of the same state, applies once.
+
+**Dispatch (DynamoDB).** The inbox item is written inside the assignment
+transaction with `attribute_not_exists(eventId)`. A redelivered command cannot
+reserve a second driver because the condition cancels the whole transaction,
+which is reported as `DUPLICATE_EVENT` and acknowledged.
+
+### 13.4 Delivery, crashes and ordering
+
+At-least-once, as documented in `docs/EVENT_CONTRACTS.md`. The two crash windows
+this design accepts are:
+
+* **Publisher:** `SendMessage` succeeded, process died before `PUBLISHED`, the
+  row is published again with the same `eventId`. Consumers deduplicate.
+* **Consumer:** the transaction committed, process died before `DeleteMessage`;
+  the message is redelivered and the inbox makes it a no-op.
+
+Ordering is enforced per aggregate: a consumer that has applied version *n*
+cannot apply an older version because of the unique constraint, and an event
+that contradicts the lifecycle is rejected by the domain (and retried, then
+dead-lettered) rather than silently ignored. Version gaps are not possible in
+M4.1 because consumed events are all version 2; an unknown or unsupported
+version is a validation failure, never an acknowledgement.
+
+### 13.5 Signing
+
+Envelopes are signed with HMAC-SHA256 over a canonical string (sorted-key JSON
+payload plus fixed metadata fields, unit-separated). Both services implement the
+codec independently — no shared module — and both assert the same published test
+vector, so a divergence in canonicalisation fails a test rather than producing
+messages the other side silently rejects. The secret comes from
+`RAAHI_EVENT_HMAC_SECRET`, must be at least 32 characters, and the service
+refuses to start without it; the local value in `.env.example` is explicitly a
+development placeholder.
+
+### 13.6 Failure taxonomy
+
+| Situation | Handling |
+|---|---|
+| Bad signature / malformed JSON / unknown type / bad payload | not acknowledged; retried; DLQ after the queue's receive limit |
+| Duplicate event id | acknowledged, no state change |
+| Trip already assigned (different event id) | inbox recorded, acknowledged |
+| No driver available | `DispatchUnavailable` recorded atomically with the inbox, acknowledged |
+| DynamoDB conditional conflict on the driver | next candidate, then `DispatchUnavailable` |
+| Unexpected outbox conflict | hard failure, not retried as "driver taken" |
+| Unknown trip on the Trip side | not acknowledged; retried; DLQ |
+
+### 13.7 Queues
+
+`raahi-dispatch-commands` (Trip → Dispatch) and `raahi-trip-events`
+(Dispatch → Trip), each with a DLQ at `maxReceiveCount=5`. The test runners use
+`*-test` queues with the same shape (DLQ at 2) so a test run cannot steal or leak
+messages from the running services.
+
+### 13.8 Verified against real infrastructure
+
+No mocked broker, database or queue in these tests. Each row was executed against
+PostgreSQL 16, DynamoDB Local and ElasticMQ in Compose.
+
+| Scenario | Test |
+|---|---|
+| Trip + outbox commit together; a rollback leaves neither | `TripOutboxIT` A |
+| Publish reaches the dispatch queue and marks the row | `TripOutboxIT` B |
+| Publisher crash after send → same bytes, same `eventId` resent | `TripOutboxIT` C |
+| Four concurrent publishers publish each event once | `TripOutboxIT` K |
+| Driver + assignment + inbox + outbox are one transaction | `DispatchEventConsumerIT` D/E |
+| `DispatchUnavailable` recorded atomically | `DispatchEventConsumerIT` F |
+| Duplicate command reserves one driver | `DispatchEventConsumerIT` D |
+| Duplicate `DriverAssigned` applies once | `TripEventConsumerIT` J |
+| Stale and contradicting aggregate versions | `TripEventConsumerIT` H |
+| Consumer crash before commit leaves no trace; redelivery applies | `TripEventConsumerIT` L |
+| Consumer crash after commit, before `DeleteMessage` | `TripEventConsumerIT` L, `DispatchEventConsumerIT` L |
+| Invalid HMAC never acknowledged | `TripEventConsumerIT`, `DispatchEventConsumerIT` I |
+| Malformed payload / unknown schema never acknowledged | `TripEventConsumerIT` I |
+| Repeatedly failing message parked in the DLQ byte-for-byte, redrive works | `TripEventConsumerIT` I |
+| HTTP → SQS → DynamoDB → SQS → HTTP | `M4EndToEndIT` L |
+
+Synchronisation is explicit: bounded polling with deadlines, `ChangeMessage-
+Visibility`/purge where the broker state matters, and real transactions. No
+assertion depends on a fixed sleep.
+
+**ElasticMQ limitation.** ElasticMQ implements the dead-letter *policy*
+(`maxReceiveCount` → `<queue>-dlq`) but has no redrive API — the AWS
+`StartMessageMoveTask`/console redrive has no local equivalent. The redrive test
+therefore performs the operator action explicitly: it reads the dead message,
+verifies the body byte-for-byte, re-sends the corrected event and deletes the DLQ
+entry. What cannot be exercised locally is the broker-side bulk move itself.

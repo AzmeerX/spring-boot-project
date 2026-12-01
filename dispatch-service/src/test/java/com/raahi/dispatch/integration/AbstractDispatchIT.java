@@ -26,7 +26,13 @@ import java.util.UUID;
  * test-scoped ones configured by the compose profile, so a test run never
  * touches a running service's data, and each test starts from empty tables.</p>
  */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        // Non-messaging dispatch suites: keep the relay and consumer from firing in
+        // a cached context and touching the queues the messaging test owns.
+        "raahi.messaging.relay-delay-ms=3600000",
+        "raahi.messaging.consumer-delay-ms=3600000",
+        "raahi.messaging.relay-initial-delay-ms=3600000",
+        "raahi.messaging.consumer-initial-delay-ms=3600000"})
 abstract class AbstractDispatchIT {
 
     @Autowired
@@ -47,6 +53,10 @@ abstract class AbstractDispatchIT {
                 properties.getDynamoDb().getDriversTable(), "driverId");
         DynamoDbTestSupport.clearTable(dynamoDbClient,
                 properties.getDynamoDb().getAssignmentsTable(), "tripId");
+        DynamoDbTestSupport.clearTable(dynamoDbClient,
+                properties.getDynamoDb().getOutboxTable(), "eventId");
+        DynamoDbTestSupport.clearTable(dynamoDbClient,
+                properties.getDynamoDb().getInboxTable(), "eventId");
     }
 
     // ------------------------------------------------------------------ HTTP

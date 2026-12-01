@@ -63,15 +63,22 @@ public class DynamoDbTableInitializer implements ApplicationRunner {
         String drivers = properties.getDynamoDb().getDriversTable();
         String assignments = properties.getDynamoDb().getAssignmentsTable();
 
+        String outbox = properties.getDynamoDb().getOutboxTable();
+        String inbox = properties.getDynamoDb().getInboxTable();
+
         createDriversTable(drivers);
         createAssignmentsTable(assignments);
+        createEventTable(outbox);
+        createEventTable(inbox);
 
         Duration timeout = properties.getDynamoDb().getTableReadyTimeout();
         awaitReady(drivers, timeout);
         awaitReady(assignments, timeout);
+        awaitReady(outbox, timeout);
+        awaitReady(inbox, timeout);
 
-        log.info("DynamoDB ready: drivers={} (index {}), assignments={}",
-                drivers, AVAILABILITY_INDEX, assignments);
+        log.info("DynamoDB ready: drivers={} (index {}), assignments={}, outbox={}, inbox={}",
+                drivers, AVAILABILITY_INDEX, assignments, outbox, inbox);
     }
 
     private void createDriversTable(String tableName) {
@@ -100,6 +107,24 @@ public class DynamoDbTableInitializer implements ApplicationRunner {
                                             .keyType(KeyType.RANGE)
                                             .build())
                             .projection(Projection.builder().projectionType(ProjectionType.ALL).build())
+                            .build())
+                    .build());
+            log.info("Created DynamoDB table {}", tableName);
+        } catch (ResourceInUseException alreadyExists) {
+            log.info("DynamoDB table {} already exists", tableName);
+        }
+    }
+
+    /** Outbox and inbox: one item per event, keyed by eventId. */
+    private void createEventTable(String tableName) {
+        try {
+            client.createTable(CreateTableRequest.builder()
+                    .tableName(tableName)
+                    .billingMode(BillingMode.PAY_PER_REQUEST)
+                    .attributeDefinitions(attribute("eventId"))
+                    .keySchema(KeySchemaElement.builder()
+                            .attributeName("eventId")
+                            .keyType(KeyType.HASH)
                             .build())
                     .build());
             log.info("Created DynamoDB table {}", tableName);
