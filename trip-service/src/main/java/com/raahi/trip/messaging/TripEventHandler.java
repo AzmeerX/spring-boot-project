@@ -1,6 +1,9 @@
 package com.raahi.trip.messaging;
 
 import com.raahi.trip.service.TripService;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.raahi.trip.domain.Trip;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -23,13 +26,23 @@ public class TripEventHandler {
 
     private static final Logger log = LoggerFactory.getLogger(TripEventHandler.class);
 
+    /** Trip event sequence: 1 requested, 2 assigned, 3 started, 4 completed, 5 paid. */
+    private static final int TRIP_COMPLETED_VERSION = 5;
+
     private final TripService trips;
     private final InboxStore inbox;
+    private final OutboxStore outbox;
+    private final EventCodec codec;
+    private final ObjectMapper objectMapper;
     private final Clock clock;
 
-    public TripEventHandler(TripService trips, InboxStore inbox, Clock clock) {
+    public TripEventHandler(TripService trips, InboxStore inbox, OutboxStore outbox,
+                            EventCodec codec, ObjectMapper objectMapper, Clock clock) {
         this.trips = trips;
         this.inbox = inbox;
+        this.outbox = outbox;
+        this.codec = codec;
+        this.objectMapper = objectMapper;
         this.clock = clock;
     }
 
@@ -53,6 +66,12 @@ public class TripEventHandler {
             case EventTypes.DISPATCH_UNAVAILABLE:
                 applyDispatchUnavailable(envelope, aggregateId, now);
                 return Outcome.APPLIED;
+            case EventTypes.ASSIGNMENT_ACCEPTED:
+                applyAssignmentAccepted(envelope, aggregateId, now);
+                return Outcome.APPLIED;
+            case EventTypes.ASSIGNMENT_COMPLETED:
+                applyAssignmentCompleted(envelope, aggregateId, now);
+                return Outcome.APPLIED;
             default:
                 throw new InvalidEventException("Unknown eventType " + envelope.getEventType());
         }
@@ -73,6 +92,53 @@ public class TripEventHandler {
         boolean changed = trips.applyDispatchUnavailable(tripId, reason, now);
         log.info("trip_dispatch_unavailable tripId={} reason={} changed={} eventId={} correlationId={}",
                 tripId, reason, changed, envelope.getEventId(), envelope.getCorrelationId());
+    }
+
+    private void applyAssignmentAccepted(EventEnvelope envelope, UUID tripId, Instant now) {
+        Instant acceptedAt = instant(envelope, "acceptedAt", now);
+        trips.applyAssignmentAccepted(tripId, acceptedAt);
+        log.info("trip_started tripId={} eventId={} correlationId={}",
+                tripId, envelope.getEventId(), envelope.getCorrelationId());
+    }
+
+    private void applyAssignmentCompleted(EventEnvelope envelope, UUID tripId, Instant now) {
+        Instant completedAt = instant(envelope, "completedAt", now);
+        Trip trip = trips.applyAssignmentCompleted(tripId, completedAt);
+        enqueueTripCompleted(trip, envelope, now);
+        log.info("trip_completed tripId={} driverId={} eventId={} correlationId={}",
+                tripId, trip.getAssignedDriverId(), envelope.getEventId(),
+                envelope.getCorrelationId());
+    }
+
+    /**
+     * The event that triggers payment capture.
+     *
+     * <p>Its own eventId, the producer's correlationId carried through, and the
+     * arriving event's id as causationId — so the whole ride can be followed from
+     * one id and Payment can deduplicate on a stable key.</p>
+     */
+    private void enqueueTripCompleted(Trip trip, EventEnvelope arriving, Instant now) {
+        ObjectNode payload = objectMapper.createObjectNode();
+        payload.put("tripId", trip.getId().toString());
+        payload.put("riderId", trip.getRiderId().toString());
+        if (trip.getAssignedDriverId() != null) {
+            payload.put("driverId", trip.getAssignedDriverId().toString());
+        }
+        payload.put("fareAmount", trip.getFareAmount());
+        payload.put("currency", trip.getCurrency());
+        payload.put("requestedAt", trip.getRequestedAt().toString());
+        payload.put("completedAt", trip.getCompletedAt().toString());
+
+        EventEnvelope event = codec.event(EventTypes.TRIP_COMPLETED, trip.getId(),
+                TRIP_COMPLETED_VERSION, arriving.getCorrelationId(), arriving.getEventId(),
+                payload, now);
+        outbox.enqueue(UUID.randomUUID(), event, codec.encode(event), now);
+    }
+
+    private static Instant instant(EventEnvelope envelope, String field, Instant fallback) {
+        return envelope.getPayload().hasNonNull(field)
+                ? Instant.parse(envelope.getPayload().get(field).asText())
+                : fallback;
     }
 
     private static UUID uuid(EventEnvelope envelope, String field) {

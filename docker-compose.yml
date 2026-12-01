@@ -177,6 +177,7 @@ services:
       RAAHI_EVENT_HMAC_SECRET: ${RAAHI_EVENT_HMAC_SECRET:-raahi-local-dev-event-secret-0123456789}
       RAAHI_DISPATCH_QUEUE: ${RAAHI_TEST_DISPATCH_QUEUE:-raahi-dispatch-commands-test}
       RAAHI_TRIP_QUEUE: ${RAAHI_TEST_TRIP_QUEUE:-raahi-trip-events-test}
+      RAAHI_PAYMENT_QUEUE: ${RAAHI_TEST_PAYMENT_QUEUE:-raahi-payment-commands-test}
     depends_on:
       postgres:
         condition: service_healthy
@@ -294,8 +295,14 @@ services:
       PAYMENT_DB_SCHEMA: ${PAYMENT_DB_SCHEMA:-payment}
       PAYMENT_DB_POOL_MAX_SIZE: ${PAYMENT_DB_POOL_MAX_SIZE:-10}
       PAYMENT_COMMISSION_RATE: ${PAYMENT_COMMISSION_RATE:-0.15}
+      # M4.2: consumes TripCompleted and captures the authorized payment.
+      RAAHI_SQS_ENDPOINT: http://elasticmq:9324
+      RAAHI_EVENT_HMAC_SECRET: ${RAAHI_EVENT_HMAC_SECRET:-raahi-local-dev-event-secret-0123456789}
+      RAAHI_PAYMENT_QUEUE: ${RAAHI_PAYMENT_QUEUE:-raahi-payment-commands}
     depends_on:
       postgres:
+        condition: service_healthy
+      elasticmq:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8082/actuator/health"]
@@ -327,8 +334,14 @@ services:
       SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-raahi_local_password}
       PAYMENT_DB_SCHEMA: payment
       PAYMENT_COMMISSION_RATE: 0.15
+      # Test-scoped queue so a test run cannot consume the running service's events.
+      RAAHI_SQS_ENDPOINT: http://elasticmq:9324
+      RAAHI_EVENT_HMAC_SECRET: ${RAAHI_EVENT_HMAC_SECRET:-raahi-local-dev-event-secret-0123456789}
+      RAAHI_PAYMENT_QUEUE: ${RAAHI_TEST_PAYMENT_QUEUE:-raahi-payment-commands-test}
     depends_on:
       postgres:
+        condition: service_healthy
+      elasticmq:
         condition: service_healthy
     command: ["mvn", "-B", "verify"]
     networks:
@@ -350,12 +363,16 @@ services:
     environment:
       M4_E2E_TRIP_URL: http://trip-service:8080
       M4_E2E_DISPATCH_URL: http://dispatch-service:8081
+      M4_E2E_PAYMENT_URL: http://payment-service:8082
     depends_on:
       trip-service:
         condition: service_healthy
       dispatch-service:
         condition: service_healthy
-    command: ["mvn", "-B", "test-compile", "failsafe:integration-test", "failsafe:verify", "-Dit.test=M4EndToEndIT"]
+      payment-service:
+        condition: service_healthy
+    command: ["mvn", "-B", "test-compile", "failsafe:integration-test", "failsafe:verify",
+              "-Dit.test=M4EndToEndIT,M4_2EndToEndIT"]
     networks:
       - raahi
 

@@ -190,4 +190,33 @@ public class TripService {
         tripRepository.save(trip);
         return changed;
     }
+
+    /**
+     * Applies AssignmentAccepted: the driver accepted, so the ride starts.
+     *
+     * @throws com.raahi.trip.domain.exception.InvalidTripStateException when the
+     *         trip cannot be started from its current state
+     */
+    @Transactional
+    public Trip applyAssignmentAccepted(UUID tripId, Instant acceptedAt) {
+        Trip trip = tripRepository.findById(tripId)
+                .orElseThrow(() -> new TripNotFoundException(tripId));
+        trip.startTrip(acceptedAt);
+        return tripRepository.save(trip);
+    }
+
+    /**
+     * Applies AssignmentCompleted: the ride is over.
+     *
+     * <p>Only legal from IN_PROGRESS, so an out-of-order completion cannot skip
+     * the start of the ride. Repeating it is a no-op at the domain level; the
+     * inbox is what prevents a second TripCompleted from being produced.</p>
+     */
+    @Transactional
+    public Trip applyAssignmentCompleted(UUID tripId, Instant completedAt) {
+        Trip trip = tripRepository.findById(tripId)
+                .orElseThrow(() -> new TripNotFoundException(tripId));
+        trip.completeTrip(completedAt);
+        return tripRepository.save(trip);
+    }
 }

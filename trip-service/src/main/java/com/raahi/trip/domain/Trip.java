@@ -103,6 +103,9 @@ public class Trip {
     @Column(name = "assigned_at")
     private Instant assignedAt;
 
+    @Column(name = "completed_at")
+    private Instant completedAt;
+
     @Column(name = "dispatch_failure_reason", length = 255)
     private String dispatchFailureReason;
 
@@ -224,6 +227,38 @@ public class Trip {
             this.dispatchFailureReason = null;
             this.updatedAt = Objects.requireNonNull(now, "now");
         }
+    }
+
+    /**
+     * Driver accepted the assignment: the ride starts.
+     *
+     * <p>The state machine has no shortcut from DRIVER_ASSIGNED to IN_PROGRESS, so
+     * both legal steps are applied in order and each is validated by
+     * {@link TripStatus}. DRIVER_ARRIVING is therefore transient here: Dispatch has
+     * no separate "driver started the ride" action in M4.2, so inventing one would
+     * be worse than recording the two transitions the domain already allows.</p>
+     */
+    public void startTrip(Instant now) {
+        if (status == TripStatus.IN_PROGRESS) {
+            return;
+        }
+        if (status == TripStatus.DRIVER_ASSIGNED) {
+            transitionTo(TripStatus.DRIVER_ARRIVING, now);
+        }
+        transitionTo(TripStatus.IN_PROGRESS, now);
+    }
+
+    /** IN_PROGRESS -> COMPLETED. Repeating it is a no-op. */
+    public void completeTrip(Instant now) {
+        if (status == TripStatus.COMPLETED) {
+            return;
+        }
+        transitionTo(TripStatus.COMPLETED, now);
+        this.completedAt = Objects.requireNonNull(now, "now");
+    }
+
+    public Instant getCompletedAt() {
+        return completedAt;
     }
 
     public DispatchStatus getDispatchStatus() {

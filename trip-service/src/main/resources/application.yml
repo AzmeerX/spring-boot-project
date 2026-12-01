@@ -90,9 +90,15 @@ raahi:
     sqs-endpoint: ${RAAHI_SQS_ENDPOINT:http://localhost:9324}
     dispatch-queue: ${RAAHI_DISPATCH_QUEUE:raahi-dispatch-commands}
     trip-queue: ${RAAHI_TRIP_QUEUE:raahi-trip-events}
+    # TripCompleted goes here; Payment consumes it.
+    payment-queue: ${RAAHI_PAYMENT_QUEUE:raahi-payment-commands}
     enabled: ${RAAHI_MESSAGING_ENABLED:true}
     publisher-delay-ms: ${RAAHI_OUTBOX_PUBLISHER_DELAY_MS:500}
     consumer-delay-ms: ${RAAHI_CONSUMER_DELAY_MS:500}
+    # The first scheduled tick is immediate by default; the integration suites set
+    # these far out so only their explicit poll()/publish calls run.
+    publisher-initial-delay-ms: ${RAAHI_PUBLISHER_INITIAL_DELAY_MS:0}
+    consumer-initial-delay-ms: ${RAAHI_CONSUMER_INITIAL_DELAY_MS:0}
   fare:
     base-fare: ${FARE_BASE_FARE:2.00}
     per-kilometer: ${FARE_PER_KILOMETER:0.75}

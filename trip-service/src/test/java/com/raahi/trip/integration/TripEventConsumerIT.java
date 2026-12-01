@@ -508,6 +508,115 @@ class TripEventConsumerIT {
         assertThat(visible(deadLetterUrl)).isZero();
     }
 
+    @Test
+    @DisplayName("B: AssignmentAccepted starts the ride through both legal transitions")
+    void assignmentAcceptedStartsTheRide() {
+        UUID tripId = createTrip();
+        UUID driverId = UUID.randomUUID();
+        send(driverAssigned(tripId, driverId));
+        consumer.poll();
+        assertThat(trip(tripId).get("status").asText()).isEqualTo("DRIVER_ASSIGNED");
+
+        send(assignmentAccepted(tripId, driverId));
+        consumer.poll();
+
+        JsonNode started = trip(tripId);
+        assertThat(started.get("status").asText()).isEqualTo("IN_PROGRESS");
+        assertThat(started.get("assignedDriverId").asText()).isEqualTo(driverId.toString());
+        assertThat(inboxCount()).isEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("C: AssignmentCompleted completes the trip and enqueues exactly one TripCompleted")
+    void assignmentCompletedCompletesTripAndEnqueuesPaymentEvent() {
+        UUID tripId = startRide(UUID.randomUUID());
+
+        String completed = assignmentCompleted(tripId);
+        send(completed);
+        consumer.poll();
+
+        JsonNode trip = trip(tripId);
+        assertThat(trip.get("status").asText()).isEqualTo("COMPLETED");
+        assertThat(trip.get("completedAt")).isNotNull();
+        assertThat(inboxCount()).isEqualTo(3);
+
+        // The payment-facing event is written in the same transaction as the trip
+        // update, carries the original correlation id, and is signed.
+        assertThat(outboxTypeCount(EventTypes.TRIP_COMPLETED)).isEqualTo(1);
+        String envelope = jdbc.queryForObject(
+                "SELECT envelope FROM trip_outbox WHERE event_type = ?",
+                String.class, EventTypes.TRIP_COMPLETED);
+        EventEnvelope produced = codec.decode(envelope);
+        assertThat(produced.getCorrelationId()).isEqualTo(tripId.toString());
+        assertThat(produced.getAggregateId()).isEqualTo(tripId.toString());
+        assertThat(produced.getPayload().get("currency").asText()).isEqualTo("AED");
+        assertThat(produced.getCausationId()).isNotBlank();
+
+        // A duplicate completion produces no second TripCompleted.
+        send(completed);
+        consumer.poll();
+        assertThat(outboxTypeCount(EventTypes.TRIP_COMPLETED)).isEqualTo(1);
+        assertThat(inboxCount()).isEqualTo(3);
+    }
+
+    @Test
+    @DisplayName("L: a completion that arrives before the ride started is not applied")
+    void completionBeforeStartIsRejected() {
+        UUID tripId = createTrip();
+        UUID driverId = UUID.randomUUID();
+        send(driverAssigned(tripId, driverId));
+        consumer.poll();
+        assertThat(trip(tripId).get("status").asText()).isEqualTo("DRIVER_ASSIGNED");
+
+        // DRIVER_ASSIGNED -> COMPLETED is not a legal transition.
+        send(assignmentCompleted(tripId));
+        consumer.poll();
+
+        assertThat(trip(tripId).get("status").asText()).isEqualTo("DRIVER_ASSIGNED");
+        assertThat(outboxTypeCount(EventTypes.TRIP_COMPLETED)).isZero();
+        // Not acknowledged: the message is still on the queue for retry/DLQ.
+        assertThat(visible(tripQueueUrl) + inFlight(tripQueueUrl)).isGreaterThanOrEqualTo(1);
+    }
+
+    private UUID startRide(UUID driverId) {
+        UUID tripId = createTrip();
+        send(driverAssigned(tripId, driverId));
+        consumer.poll();
+        send(assignmentAccepted(tripId, driverId));
+        consumer.poll();
+        assertThat(trip(tripId).get("status").asText()).isEqualTo("IN_PROGRESS");
+        return tripId;
+    }
+
+    private String assignmentAccepted(UUID tripId, UUID driverId) {
+        ObjectNode payload = objectMapper.createObjectNode();
+        payload.put("tripId", tripId.toString());
+        payload.put("driverId", driverId.toString());
+        payload.put("assignmentId", tripId.toString());
+        payload.put("assignmentStatus", "ACCEPTED");
+        payload.put("acceptedAt", Instant.now().toString());
+        return codec.encode(codec.event(EventTypes.ASSIGNMENT_ACCEPTED, tripId, 3,
+                tripId.toString(), null, payload, Instant.now()));
+    }
+
+    private String assignmentCompleted(UUID tripId) {
+        ObjectNode payload = objectMapper.createObjectNode();
+        payload.put("tripId", tripId.toString());
+        payload.put("driverId", UUID.randomUUID().toString());
+        payload.put("assignmentId", tripId.toString());
+        payload.put("assignmentStatus", "COMPLETED");
+        payload.put("assignedAt", Instant.now().toString());
+        payload.put("completedAt", Instant.now().toString());
+        return codec.encode(codec.event(EventTypes.ASSIGNMENT_COMPLETED, tripId, 4,
+                tripId.toString(), null, payload, Instant.now()));
+    }
+
+    private long outboxTypeCount(String eventType) {
+        Integer count = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM trip_outbox WHERE event_type = ?", Integer.class, eventType);
+        return count == null ? 0 : count;
+    }
+
     private JsonNode trips(UUID tripId) {
         Map<String, Object> row = jdbc.queryForMap("SELECT version FROM trips WHERE id = ?", tripId);
         return objectMapper.valueToTree(row);

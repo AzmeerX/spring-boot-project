@@ -14,6 +14,9 @@ public class MessagingProperties {
     private String dispatchQueue = "raahi-dispatch-commands";
     private String tripQueue = "raahi-trip-events";
 
+    /** Destination for TripCompleted: the Payment Service's queue. */
+    private String paymentQueue = "raahi-payment-commands";
+
     /** Messaging can be disabled for unit tests that do not need a broker. */
     private boolean enabled = true;
 
@@ -57,6 +60,14 @@ public class MessagingProperties {
 
     public void setTripQueue(String tripQueue) {
         this.tripQueue = tripQueue;
+    }
+
+    public String getPaymentQueue() {
+        return paymentQueue;
+    }
+
+    public void setPaymentQueue(String paymentQueue) {
+        this.paymentQueue = paymentQueue;
     }
 
     public boolean isEnabled() {

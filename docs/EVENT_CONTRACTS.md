@@ -85,6 +85,64 @@ rejected by the consumer.
 }
 ```
 
+### 2.4 `AssignmentAccepted` (published by Dispatch, consumed by Trip)
+
+Published when the driver accepts the reservation; the trip moves
+`DRIVER_ASSIGNED → DRIVER_ARRIVING → IN_PROGRESS`. `aggregateVersion` 3.
+
+```json
+{
+  "tripId": "0b9e...",
+  "driverId": "9a7b...",
+  "assignmentId": "0b9e...",
+  "assignmentStatus": "ACCEPTED",
+  "acceptedAt": "2026-12-01T10:00:00Z"
+}
+```
+
+### 2.5 `AssignmentCompleted` (published by Dispatch, consumed by Trip)
+
+Published when the driver finishes the ride; the trip moves
+`IN_PROGRESS → COMPLETED`. `aggregateVersion` 4.
+
+```json
+{
+  "tripId": "0b9e...",
+  "driverId": "9a7b...",
+  "assignmentId": "0b9e...",
+  "assignmentStatus": "COMPLETED",
+  "assignedAt": "2026-12-01T09:58:00Z",
+  "completedAt": "2026-12-01T10:12:00Z"
+}
+```
+
+### 2.6 `TripCompleted` (published by Trip, consumed by Payment)
+
+Produced in the same transaction that completes the trip, so a trip cannot be
+COMPLETED without its payment event. `aggregateVersion` 5, `correlationId` is the
+original trip id, `causationId` is the `AssignmentCompleted` event id.
+
+```json
+{
+  "tripId": "0b9e...",
+  "riderId": "3f0c...",
+  "driverId": "9a7b...",
+  "fareAmount": 35.06,
+  "currency": "AED",
+  "requestedAt": "2026-12-01T09:55:00Z",
+  "completedAt": "2026-12-01T10:12:00Z"
+}
+```
+
+The consumer refuses an event whose `currency` or `fareAmount` does not match the
+payment it found for that trip: paying a different amount than was authorized is a
+contract violation, not something to reconcile silently.
+
+### 2.7 `PaymentCaptured` — not emitted in M4.2
+
+There is no consumer for it yet, so emitting it would add an outbox, a queue and a
+DLQ with no guarantee attached. It is M4.3 work (settlement reconciliation).
+
 ## 3. Compatibility rules
 
 * **Additive changes** (a new optional payload field, still within
@@ -179,4 +237,4 @@ signature:
 |---|---|---|---|
 | `raahi-dispatch-commands` | Trip | Dispatch | `raahi-dispatch-commands-dlq` (maxReceiveCount 5) |
 | `raahi-trip-events` | Dispatch | Trip | `raahi-trip-events-dlq` (maxReceiveCount 5) |
-| `raahi-payment-commands` | — (M4.2) | Payment | `raahi-payment-commands-dlq` |
+| `raahi-payment-commands` | Trip (`TripCompleted`) | Payment | `raahi-payment-commands-dlq` (maxReceiveCount 5) |

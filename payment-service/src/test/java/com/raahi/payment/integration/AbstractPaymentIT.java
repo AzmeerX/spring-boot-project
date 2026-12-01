@@ -21,7 +21,11 @@ import java.util.UUID;
  * ledger immutability trigger forbids deletes by design. Seeded accounts are
  * kept with RESTART IDENTITY not needed (UUID keys).</p>
  */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        // Payment suites that are not about messaging: keep the consumer quiet so a
+        // cached context cannot consume the queue a capture test is about to assert.
+        "raahi.messaging.consumer-delay-ms=3600000",
+        "raahi.messaging.consumer-initial-delay-ms=3600000"})
 abstract class AbstractPaymentIT {
 
     @Autowired
@@ -33,7 +37,7 @@ abstract class AbstractPaymentIT {
     @BeforeEach
     void cleanDatabase() {
         jdbc.execute("TRUNCATE TABLE ledger_entries, ledger_journals, refunds, "
-                + "payment_operations, payments CASCADE");
+                + "payment_operations, payment_event_inbox, payments CASCADE");
     }
 
     protected ResponseEntity<JsonNode> post(String path, String idempotencyKey, String body) {

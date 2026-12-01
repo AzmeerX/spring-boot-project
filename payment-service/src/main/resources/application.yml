@@ -86,6 +86,19 @@ raahi:
     # PaymentGateway interface without touching the domain.
     gateway: ${PAYMENT_GATEWAY:local-fake}
 
+  messaging:
+    # Shared event secret; no default, so the service cannot start unable to verify.
+    hmac-secret: ${RAAHI_EVENT_HMAC_SECRET:}
+    sqs-endpoint: ${RAAHI_SQS_ENDPOINT:http://localhost:9324}
+    payment-queue: ${RAAHI_PAYMENT_QUEUE:raahi-payment-commands}
+    enabled: ${RAAHI_MESSAGING_ENABLED:true}
+    consumer-delay-ms: ${RAAHI_CONSUMER_DELAY_MS:500}
+    # The first tick is immediate by default; tests set this far out and drive poll().
+    consumer-initial-delay-ms: ${RAAHI_CONSUMER_INITIAL_DELAY_MS:0}
+    consumer-wait-seconds: ${RAAHI_CONSUMER_WAIT_SECONDS:1}
+    consumer-max-messages: ${RAAHI_CONSUMER_MAX_MESSAGES:10}
+    visibility-seconds: ${RAAHI_CONSUMER_VISIBILITY_SECONDS:30}
+
 logging:
   level:
     root: INFO

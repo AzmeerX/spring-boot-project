@@ -68,4 +68,17 @@ public interface AssignmentRepository {
                                       Driver expectedDriver,
                                       Assignment updated,
                                       Driver updatedDriver);
+
+    /**
+     * Same transition, plus an outbox event written in the same transaction.
+     *
+     * <p>A null event means "no event for this transition". Because the put is
+     * part of the same {@code TransactWriteItems}, a completion can never be
+     * persisted without its event, or the event without the completion.</p>
+     */
+    TransitionOutcome applyTransition(Assignment expected,
+                                      Driver expectedDriver,
+                                      Assignment updated,
+                                      Driver updatedDriver,
+                                      OutboxMessage event);
 }

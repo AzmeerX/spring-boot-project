@@ -50,10 +50,11 @@ public class OutboxStore {
                         + "WHERE id IN (SELECT id FROM trip_outbox "
                         + "              WHERE status = 'PENDING' AND next_attempt_at <= ? "
                         + "              ORDER BY created_at LIMIT ? FOR UPDATE SKIP LOCKED) "
-                        + "RETURNING id, event_id, envelope, attempts",
+                        + "RETURNING id, event_id, event_type, envelope, attempts",
                 (rs, rowNum) -> new ClaimedEvent(
                         (UUID) rs.getObject("id"),
                         (UUID) rs.getObject("event_id"),
+                        rs.getString("event_type"),
                         rs.getString("envelope"),
                         rs.getInt("attempts")),
                 timestamp(leaseUntil), timestamp(now), limit);
@@ -92,12 +93,14 @@ public class OutboxStore {
 
         private final UUID id;
         private final UUID eventId;
+        private final String eventType;
         private final String envelope;
         private final int attempts;
 
-        public ClaimedEvent(UUID id, UUID eventId, String envelope, int attempts) {
+        public ClaimedEvent(UUID id, UUID eventId, String eventType, String envelope, int attempts) {
             this.id = id;
             this.eventId = eventId;
+            this.eventType = eventType;
             this.envelope = envelope;
             this.attempts = attempts;
         }
@@ -108,6 +111,10 @@ public class OutboxStore {
 
         public UUID getEventId() {
             return eventId;
+        }
+
+        public String getEventType() {
+            return eventType;
         }
 
         public String getEnvelope() {

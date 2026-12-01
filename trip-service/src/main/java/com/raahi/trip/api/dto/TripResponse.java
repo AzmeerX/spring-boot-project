@@ -33,6 +33,7 @@ public class TripResponse {
     private final String dispatchStatus;
     private final String assignedDriverId;
     private final Instant assignedAt;
+    private final Instant completedAt;
     private final String dispatchFailureReason;
     private final List<TripStatus> allowedNextStatuses;
 
@@ -52,6 +53,7 @@ public class TripResponse {
         this.dispatchStatus = trip.getDispatchStatus() == null ? null : trip.getDispatchStatus().name();
         this.assignedDriverId = trip.getAssignedDriverId() == null ? null : trip.getAssignedDriverId().toString();
         this.assignedAt = trip.getAssignedAt();
+        this.completedAt = trip.getCompletedAt();
         this.dispatchFailureReason = trip.getDispatchFailureReason();
         this.allowedNextStatuses = new ArrayList<>(trip.getStatus().allowedNextStatuses());
     }
@@ -78,6 +80,10 @@ public class TripResponse {
 
     public Instant getAssignedAt() {
         return assignedAt;
+    }
+
+    public Instant getCompletedAt() {
+        return completedAt;
     }
 
     public String getDispatchFailureReason() {

@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 
 /**
  * The dispatch use cases: assign a driver to a trip and drive the assignment
@@ -207,6 +208,35 @@ public class DispatchService {
                 assignment.getTripId(), eventCodec.encode(envelope), now);
     }
 
+    private OutboxMessage assignmentAcceptedMessage(Assignment assignment, Instant now) {
+        ObjectNode payload = objectMapper.createObjectNode();
+        payload.put("tripId", assignment.getTripId().toString());
+        payload.put("driverId", assignment.getDriverId().toString());
+        payload.put("assignmentId", assignment.getTripId().toString());
+        payload.put("assignmentStatus", assignment.getStatus().name());
+        payload.put("acceptedAt", assignment.getAcceptedAt().toString());
+
+        EventEnvelope envelope = eventCodec.event(EventTypes.ASSIGNMENT_ACCEPTED,
+                assignment.getTripId(), 3, assignment.getTripId().toString(), null, payload, now);
+        return new OutboxMessage(UUID.fromString(envelope.getEventId()), envelope.getEventType(),
+                assignment.getTripId(), eventCodec.encode(envelope), now);
+    }
+
+    private OutboxMessage assignmentCompletedMessage(Assignment assignment, Instant now) {
+        ObjectNode payload = objectMapper.createObjectNode();
+        payload.put("tripId", assignment.getTripId().toString());
+        payload.put("driverId", assignment.getDriverId().toString());
+        payload.put("assignmentId", assignment.getTripId().toString());
+        payload.put("assignmentStatus", assignment.getStatus().name());
+        payload.put("assignedAt", assignment.getAssignedAt().toString());
+        payload.put("completedAt", assignment.getCompletedAt().toString());
+
+        EventEnvelope envelope = eventCodec.event(EventTypes.ASSIGNMENT_COMPLETED,
+                assignment.getTripId(), 4, assignment.getTripId().toString(), null, payload, now);
+        return new OutboxMessage(UUID.fromString(envelope.getEventId()), envelope.getEventType(),
+                assignment.getTripId(), eventCodec.encode(envelope), now);
+    }
+
     private OutboxMessage dispatchUnavailableMessage(UUID tripId,
                                                      BigDecimal radiusKm,
                                                      int considered,
@@ -267,21 +297,24 @@ public class DispatchService {
     public DispatchResult accept(UUID tripId) {
         return transitionTo(tripId, AssignmentStatus.ACCEPTED, "accepted",
                 (now, assignment) -> assignment.accept(now),
-                (now, driver) -> driver.acceptTrip(now));
+                (now, driver) -> driver.acceptTrip(now),
+                (now, assignment) -> assignmentAcceptedMessage(assignment, now));
     }
 
     /** Driver RESERVED -> AVAILABLE (released), assignment ASSIGNED -> CANCELLED. */
     public DispatchResult cancel(UUID tripId) {
         return transitionTo(tripId, AssignmentStatus.CANCELLED, "cancelled",
                 (now, assignment) -> assignment.cancel(now),
-                (now, driver) -> driver.release(tripId, now));
+                (now, driver) -> driver.release(tripId, now),
+                (now, assignment) -> null);
     }
 
     /** Driver ON_TRIP -> AVAILABLE, assignment ACCEPTED -> COMPLETED. */
     public DispatchResult complete(UUID tripId) {
         return transitionTo(tripId, AssignmentStatus.COMPLETED, "completed",
                 (now, assignment) -> assignment.complete(now),
-                (now, driver) -> driver.release(tripId, now));
+                (now, driver) -> driver.release(tripId, now),
+                (now, assignment) -> assignmentCompletedMessage(assignment, now));
     }
 
     /**
@@ -298,7 +331,8 @@ public class DispatchService {
                                         AssignmentStatus target,
                                         String action,
                                         BiConsumer<Instant, Assignment> assignmentStep,
-                                        BiConsumer<Instant, Driver> driverStep) {
+                                        BiConsumer<Instant, Driver> driverStep,
+                                        BiFunction<Instant, Assignment, OutboxMessage> eventFactory) {
         for (int attempt = 0; attempt < TRANSITION_ATTEMPTS; attempt++) {
             Assignment assignment = requireAssignment(tripId);
 
@@ -319,8 +353,13 @@ public class DispatchService {
             Driver updatedDriver = driver.copy();
             driverStep.accept(now, updatedDriver);
 
-            TransitionOutcome outcome =
-                    assignments.applyTransition(assignment, driver, updatedAssignment, updatedDriver);
+            // The event describes the state this transaction is about to persist,
+            // and is written inside that same transaction: the lifecycle change and
+            // its event cannot diverge.
+            OutboxMessage event = eventFactory.apply(now, updatedAssignment);
+
+            TransitionOutcome outcome = assignments.applyTransition(
+                    assignment, driver, updatedAssignment, updatedDriver, event);
 
             if (outcome == TransitionOutcome.APPLIED) {
                 return DispatchResult.transitioned(updatedAssignment, updatedDriver,

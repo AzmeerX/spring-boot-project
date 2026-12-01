@@ -50,6 +50,10 @@ Infrastructure running locally:
   HMAC-signed envelopes, at-least-once delivery with consumer-side deduplication.
   `POST /api/v1/trips` now ends with `DRIVER_ASSIGNED` without either service
   calling the other.
+* **Automated payment capture (M4.2)** — completing the ride emits
+  `AssignmentCompleted`, the Trip Service completes the trip and emits
+  `TripCompleted`, and the Payment Service captures the authorized payment by
+  itself. Exactly one capture and one balanced ledger journal per trip.
 
 ---
 
@@ -606,6 +610,48 @@ Useful knobs: `RAAHI_EVENT_HMAC_SECRET` (min 32 chars, required),
 
 ---
 
+## Automated payment capture (Milestone 4.2)
+
+The ride completes itself. The driver finishes, Dispatch records the completion,
+Trip completes the trip, and Payment captures the authorization it already holds —
+no operator, no manual `/capture` call.
+
+```
+POST /internal/v1/dispatch/assignments/{tripId}/accept
+  └─ one DynamoDB transaction: driver ON_TRIP, assignment ACCEPTED,
+     outbox AssignmentAccepted
+       └─ raahi-trip-events → Trip: DRIVER_ASSIGNED → DRIVER_ARRIVING → IN_PROGRESS
+
+POST /internal/v1/dispatch/assignments/{tripId}/complete
+  └─ one DynamoDB transaction: driver AVAILABLE, assignment COMPLETED,
+     completedAt, revision+1, outbox AssignmentCompleted
+       └─ raahi-trip-events → Trip: IN_PROGRESS → COMPLETED
+            └─ one PostgreSQL transaction: trips + trip_inbox + outbox TripCompleted
+                 └─ raahi-payment-commands → Payment: capture
+                      └─ inbox + payment CAPTURED + journal + 3 postings + operation
+```
+
+Why the payment can be trusted after a crash:
+
+* **The provider call happens between two transactions.** The reference sent to
+  the provider is derived from the payment id, so a retry is the *same* provider
+  operation: the fake (like a real PSP idempotency key) replays its original
+  result instead of charging twice.
+* **Three independent guards against a second capture:** the payment status, the
+  inbox unique `(trip_id, event_type)`, and
+  `uq_ledger_journals_operation (CAPTURE, payment_id)` in the database.
+* **Commit before acknowledge.** The message is deleted only after the capture,
+  the journal and the inbox row commit together; a crash before that leaves the
+  message on the queue and the database untouched.
+
+What is guaranteed is exactly-once **financial effect**, not exactly-once
+delivery.
+
+Design detail and the full failure taxonomy:
+[`docs/M4_2_PAYMENT_INTEGRATION.md`](docs/M4_2_PAYMENT_INTEGRATION.md).
+
+---
+
 ## Running the tests
 
 ```bash
@@ -653,12 +699,13 @@ com.raahi.trip.service.TripServiceTest        16 tests   0 failures
 
 com.raahi.trip.integration.TripApiIT          11 tests   0 failures / 0 errors / 0 skipped
 com.raahi.trip.integration.TripConcurrencyIT   2 tests   0 failures / 0 errors / 0 skipped
-com.raahi.trip.integration.TripEventConsumerIT 12 tests  0 failures / 0 errors / 0 skipped
+com.raahi.trip.integration.TripEventConsumerIT 15 tests  0 failures / 0 errors / 0 skipped
 com.raahi.trip.integration.TripIdempotencyIT   7 tests   0 failures / 0 errors / 0 skipped
 com.raahi.trip.integration.TripOutboxIT        5 tests   0 failures / 0 errors / 0 skipped
-com.raahi.trip.integration.M4EndToEndIT        1 test    skipped (needs the running stack; see below)
+com.raahi.trip.integration.M4EndToEndIT        1 test    skipped here; executed by the e2e profile
+com.raahi.trip.integration.M4_2EndToEndIT      1 test    skipped here; executed by the e2e profile
                                             ---------
-                                              38 tests   0 failures / 1 skipped   (failsafe)
+                                              42 tests   0 failures / 2 skipped   (failsafe)
 ```
 
 What the integration suite actually covers, end to end: full
@@ -710,8 +757,9 @@ com.raahi.dispatch.integration.DriverApiIT            10 tests   0 failures / 0 
 com.raahi.dispatch.integration.DriverTransitionRaceIT  5 tests   0 failures / 0 errors / 0 skipped
 com.raahi.dispatch.integration.LifecycleContentionIT   4 tests   0 failures / 0 errors / 0 skipped
 com.raahi.dispatch.integration.NearbySearchIT         10 tests   0 failures / 0 errors / 0 skipped
+com.raahi.dispatch.integration.AssignmentCompletionEventIT 3 tests  0 failures / 0 errors / 0 skipped
                                                     ---------
-                                                      55 tests   0 failures / 0 errors / 0 skipped   (failsafe)
+                                                      58 tests   0 failures / 0 errors / 0 skipped   (failsafe)
 ```
 
 The integration tests run the real application against DynamoDB Local over HTTP:
@@ -759,8 +807,9 @@ com.raahi.payment.service.RequestFingerprintTest        4 tests   0 failures
 com.raahi.payment.integration.PaymentLifecycleIT       13 tests   0 failures / 0 errors / 0 skipped
 com.raahi.payment.integration.LedgerIT                  8 tests   0 failures / 0 errors / 0 skipped
 com.raahi.payment.integration.PaymentConcurrencyIT      6 tests   0 failures / 0 errors / 0 skipped
+com.raahi.payment.integration.PaymentCaptureIT          8 tests   0 failures / 0 errors / 0 skipped
                                                     ---------
-                                                      27 tests   0 failures / 0 errors / 0 skipped   (failsafe)
+                                                      35 tests   0 failures / 0 errors / 0 skipped   (failsafe)
 ```
 
 The integration tests use the real service over HTTP and a real PostgreSQL 16
@@ -897,9 +946,10 @@ Spring Boot's own overrides work too, e.g. `SPRING_DATASOURCE_URL`,
 ## Known limitations
 
 * **No authentication/authorisation.** `riderId` is taken from the request body
-  and the payment API is open; milestone 4.2 replaces that with a JWT subject.
-* **Messaging is Trip ↔ Dispatch only.** Payment still owns no events, so a
-  completed trip does not yet produce a payment. That wiring is milestone 4.2.
+  and the payment API is open; milestone 4.3 replaces that with a JWT subject.
+* **Payment emits no events.** `PaymentCaptured` is not produced yet; there is no
+  consumer for it, so emitting one would add a queue and a DLQ for no guarantee.
+  Settlement reconciliation is milestone 4.3.
 * **ElasticMQ has no redrive API.** It implements the dead-letter policy
   (`maxReceiveCount` → `<queue>-dlq`) but not the AWS `StartMessageMoveTask`
   equivalent, so a redrive is an explicit operator action in the test rather
@@ -931,7 +981,7 @@ Spring Boot's own overrides work too, e.g. `SPRING_DATASOURCE_URL`,
 
 ## Next milestone
 
-**Milestone 4.2 — production hardening (pending)**: authentication on the payment
+**Milestone 4.3 — production hardening (pending)**: authentication on the payment
 and dispatch APIs, Trip → Payment wiring over SQS (completing the event
 backbone), provider webhooks, settlement reconciliation, and observability
 (metrics, traces, structured logs) across all three services.

@@ -822,3 +822,82 @@ assertion depends on a fixed sleep.
 therefore performs the operator action explicitly: it reads the dead message,
 verifies the body byte-for-byte, re-sends the corrected event and deletes the DLQ
 entry. What cannot be exercised locally is the broker-side bulk move itself.
+
+## 14. Trip → Payment messaging (M4.2)
+
+Completes the ride: the driver finishes, Dispatch says so, Trip completes the
+trip, and Payment captures the authorization it already holds. Same three pieces
+as §13 — signed envelope, transactional outbox, durable inbox — applied one hop
+further.
+
+### 14.1 The extra hops
+
+```
+POST /internal/v1/dispatch/assignments/{tripId}/accept
+  └─ DynamoDB tx: driver ON_TRIP, assignment ACCEPTED, outbox AssignmentAccepted (v3)
+       └─ raahi-trip-events → Trip: DRIVER_ASSIGNED → DRIVER_ARRIVING → IN_PROGRESS
+
+POST .../complete
+  └─ DynamoDB tx: driver AVAILABLE, assignment COMPLETED, completedAt, revision+1,
+     outbox AssignmentCompleted (v4)
+       └─ raahi-trip-events → Trip: IN_PROGRESS → COMPLETED (completedAt)
+            └─ PostgreSQL tx: trips row + trip_inbox row + outbox TripCompleted (v5)
+                 └─ raahi-payment-commands → Payment: capture
+```
+
+### 14.2 Why the completion transaction is three records
+
+`applyTransition` writes the driver, the assignment and the outbox item in one
+`TransactWriteItems`. Adding a fourth writer (a separate "publish" step) would
+reintroduce exactly the gap M4.1 closed: a completed assignment with no event.
+The repository therefore takes an optional `OutboxMessage` and appends its `Put`
+to the same transaction; `null` means "this transition produces no event"
+(cancellation).
+
+### 14.3 Two legal steps from one acceptance event
+
+`TripStatus` has no shortcut from `DRIVER_ASSIGNED` to `IN_PROGRESS`. Rather than
+invent a Dispatch state machine that does not exist, `Trip.startTrip` applies
+`DRIVER_ASSIGNED → DRIVER_ARRIVING → IN_PROGRESS`, each validated by the same
+transition table. `DRIVER_ARRIVING` is therefore transient in M4.2 — a real
+"driver started the ride" action is M4.3 work.
+
+### 14.4 Capture: where the transaction stops
+
+The provider is called between two transactions, deliberately:
+
+1. read the payment (no lock) and verify it is AUTHORIZED for this trip/amount/currency;
+2. `gateway.capture(operationReference(paymentId, "CAPTURE"), …)` — outside any transaction;
+3. one transaction: lock the payment row, claim the inbox, re-check the status,
+   post the journal, move the payment to CAPTURED, complete the operation row;
+4. delete the SQS message.
+
+Crash between 2 and 3: the provider has the capture, the database has nothing;
+the retry presents the identical reference and the provider replays its approval,
+so exactly one capture is booked. Crash between 3 and 4: the inbox already holds
+the event id, so the redelivery is a no-op. Two concurrent deliveries: both call
+the provider with the same reference, the row lock serialises them, and the loser
+finds the claimed inbox or a CAPTURED payment.
+
+Exactly-once **financial effect** is the guarantee. Exactly-once delivery is not
+claimed anywhere.
+
+### 14.5 Verified against real infrastructure
+
+| Scenario | Test |
+|---|---|
+| Completion writes exactly one event in the lifecycle transaction | `AssignmentCompletionEventIT.completionEmitsOneEvent` |
+| Acceptance emits once; repeating emits nothing | `AssignmentCompletionEventIT.acceptanceEmitsOneEventAndIsIdempotent` |
+| An illegal completion emits no event | `AssignmentCompletionEventIT.illegalCompletionEmitsNoEvent` |
+| Trip consumes acceptance → IN_PROGRESS | `TripEventConsumerIT.assignmentAcceptedStartsTheRide` |
+| TripCompleted atomic with trip completion + inbox | `TripEventConsumerIT.assignmentCompletedCompletesTripAndEnqueuesPaymentEvent` |
+| Out-of-order completion rejected, not applied | `TripEventConsumerIT.completionBeforeStartIsRejected` |
+| Payment consumes TripCompleted and captures | `PaymentCaptureIT.consumesTripCompletedAndCaptures` |
+| Non-AUTHORIZED payment never captured | `PaymentCaptureIT.doesNotCapturePaymentInInvalidState` |
+| Duplicate TripCompleted → one capture | `PaymentCaptureIT.duplicateDeliveryDoesNotCaptureTwice` |
+| Provider succeeded, app crashed before commit, retry recovers | `PaymentCaptureIT.gatewaySucceededButCommitCrashedThenRecovers` |
+| Commit then crash before delete → harmless redelivery | `PaymentCaptureIT.commitBeforeDeleteIsAbsorbedOnRedelivery` |
+| Two concurrent deliveries → one capture, one journal | `PaymentCaptureIT.concurrentDeliveriesCaptureOnce` |
+| Invalid HMAC rejected | `PaymentCaptureIT.invalidSignatureIsRejected` |
+| Unauthorized payment leaves the event on the queue | `PaymentCaptureIT.unauthorizedPaymentLeavesEventOnQueue` |
+| Full ride, HTTP only, capture never called | `M4_2EndToEndIT.fullRideToCapturedPayment` |

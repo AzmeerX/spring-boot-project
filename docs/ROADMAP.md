@@ -145,7 +145,40 @@ broker-managed operation.
 
 ---
 
-## Milestone 4.2 — Production hardening (pending)
+## Milestone 4.2 — Automated payment capture ✅ DONE
+
+Goal: a completed ride captures its authorized payment with no operator in the
+loop.
+
+**Delivered**
+
+* Dispatch publishes `AssignmentAccepted` and `AssignmentCompleted` **inside the
+  same `TransactWriteItems`** as the driver/assignment change, so a completion
+  cannot be persisted without its event (or the reverse).
+* Trip consumes both, applying only legal lifecycle steps
+  (`DRIVER_ASSIGNED → DRIVER_ARRIVING → IN_PROGRESS → COMPLETED`) and writing
+  `TripCompleted` in the same PostgreSQL transaction as the trip update and the
+  inbox row.
+* Trip's outbox routes by event type: trip lifecycle to `raahi-dispatch-commands`,
+  `TripCompleted` to `raahi-payment-commands`.
+* Payment consumes `TripCompleted`: verifies HMAC and the contract, checks the
+  payment is AUTHORIZED for that trip, amount and currency, calls the provider
+  **outside** the transaction, then commits inbox + payment + journal + ledger +
+  operation row together and only then deletes the message.
+* Capture recovery: the provider reference is derived from the payment id, so a
+  retry after a crash is the same provider operation; the fake replays its result.
+* One capture per trip is enforced three ways: payment status, the inbox unique
+  `(trip_id, event_type)`, and `uq_ledger_journals_operation (CAPTURE, payment)`.
+* Verified: 3 dispatch completion-event ITs, 3 trip completion ITs, 8 payment
+  capture ITs, plus a full HTTP→SQS→DynamoDB→SQS→PostgreSQL→SQS→PostgreSQL
+  end-to-end test that never calls `/capture`.
+
+**Known limitation:** `PaymentCaptured` is not emitted (no consumer yet), and
+ElasticMQ still has no redrive API.
+
+---
+
+## Milestone 4.3 — Production hardening (pending)
 
 * **Idempotency keys** on `POST /api/v1/trips` (header + persisted key table).
 * **AuthN/AuthZ**: rider identity comes from a signed JWT instead of the body;

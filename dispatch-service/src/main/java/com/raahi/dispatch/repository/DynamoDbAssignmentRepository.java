@@ -235,14 +235,29 @@ public class DynamoDbAssignmentRepository implements AssignmentRepository {
                                              Driver expectedDriver,
                                              Assignment updated,
                                              Driver updatedDriver) {
+        return applyTransition(expected, expectedDriver, updated, updatedDriver, null);
+    }
+
+    @Override
+    public TransitionOutcome applyTransition(Assignment expected,
+                                             Driver expectedDriver,
+                                             Assignment updated,
+                                             Driver updatedDriver,
+                                             OutboxMessage event) {
         Update driverUpdate = driverUpdate(expectedDriver, updatedDriver);
         Update assignmentUpdate = assignmentUpdate(expected, updated);
 
+        List<TransactWriteItem> items = new ArrayList<>();
+        items.add(TransactWriteItem.builder().update(driverUpdate).build());
+        items.add(TransactWriteItem.builder().update(assignmentUpdate).build());
+        if (event != null) {
+            items.add(MessagingItems.transactionItem(MessagingItems.outboxPut(
+                    outboxTable, event, event.getCreatedAt().getEpochSecond())));
+        }
+
         try {
             client.transactWriteItems(TransactWriteItemsRequest.builder()
-                    .transactItems(
-                            TransactWriteItem.builder().update(driverUpdate).build(),
-                            TransactWriteItem.builder().update(assignmentUpdate).build())
+                    .transactItems(items)
                     .build());
             updatedDriver.applyRevision(expectedDriver.getRevision() + 1);
             return TransitionOutcome.APPLIED;

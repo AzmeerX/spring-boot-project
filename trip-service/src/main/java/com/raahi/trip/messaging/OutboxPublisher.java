@@ -51,7 +51,8 @@ public class OutboxPublisher {
         if (!properties.isEnabled()) {
             return;
         }
-        String queueUrl = MessagingConfig.queueUrl(properties.getSqsEndpoint(), properties.getDispatchQueue());
+        String dispatchQueueUrl = MessagingConfig.queueUrl(properties.getSqsEndpoint(), properties.getDispatchQueue());
+        String paymentQueueUrl = MessagingConfig.queueUrl(properties.getSqsEndpoint(), properties.getPaymentQueue());
         List<OutboxStore.ClaimedEvent> claimed;
         try {
             claimed = store.claim(properties.getPublisherBatchSize(),
@@ -62,6 +63,12 @@ public class OutboxPublisher {
         }
 
         for (OutboxStore.ClaimedEvent event : claimed) {
+            // One outbox, several destinations: dispatch receives trip lifecycle
+            // commands, payment receives TripCompleted. Routing is by event type so
+            // a new consumer needs no new table.
+            boolean forPayment = EventTypes.TRIP_COMPLETED.equals(event.getEventType());
+            String queueUrl = forPayment ? paymentQueueUrl : dispatchQueueUrl;
+            String queueName = forPayment ? properties.getPaymentQueue() : properties.getDispatchQueue();
             try {
                 sqs.sendMessage(SendMessageRequest.builder()
                         .queueUrl(queueUrl)
@@ -69,7 +76,8 @@ public class OutboxPublisher {
                         .build());
                 store.markPublished(event.getId(), Instant.now(clock));
                 metrics.published();
-                log.info("outbox_published eventId={} queue={}", event.getEventId(), properties.getDispatchQueue());
+                log.info("outbox_published eventId={} type={} queue={}",
+                        event.getEventId(), event.getEventType(), queueName);
             } catch (RuntimeException e) {
                 int attempts = event.getAttempts() + 1;
                 long backoff = Math.min(MAX_BACKOFF_MS, 500L * (1L << Math.min(attempts, 6)));
