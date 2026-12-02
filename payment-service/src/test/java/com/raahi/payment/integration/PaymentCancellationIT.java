@@ -14,6 +14,14 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.Future;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.CountDownLatch;
+import com.raahi.payment.service.RequestFingerprint;
+import com.raahi.payment.gateway.PaymentGateway;
+import com.raahi.payment.gateway.GatewayResult;
 import org.springframework.boot.test.context.SpringBootTest;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.GetQueueAttributesRequest;
@@ -47,6 +55,9 @@ class PaymentCancellationIT extends AbstractPaymentIT {
 
     @Autowired
     private PaymentEventConsumer consumer;
+
+    @Autowired
+    private PaymentGateway gateway;
 
     @Autowired
     private PaymentTripCancellations cancellations;
@@ -232,6 +243,91 @@ class PaymentCancellationIT extends AbstractPaymentIT {
         assertThat(cancellations.exists(tripId)).isFalse();
         assertThat(countRows("SELECT COUNT(*) FROM payment_event_inbox")).isZero();
         assertThat(queueTotal(queueUrl)).isGreaterThanOrEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("5: a provider void whose commit was lost replays instead of voiding twice")
+    void gatewayVoidReplaysAfterCrashBeforeCommit() {
+        UUID tripId = UUID.randomUUID();
+        UUID paymentId = UUID.fromString(post("/api/v1/payments", UUID.randomUUID().toString(),
+                createBody(tripId, "1000.00", "AED")).getBody().get("id").asText());
+        authorize(paymentId, "tok_ok", UUID.randomUUID().toString());
+
+        String reference = RequestFingerprint.operationReference(paymentId, "VOID");
+
+        // The provider processed the void and the service died before its COMMIT.
+        // This is the crash window: the money is released at the provider but no
+        // row in our database knows it yet.
+        GatewayResult first = gateway.voidAuthorization(reference);
+        assertThat(first.isApproved()).isTrue();
+        assertThat(status(paymentId)).isEqualTo("AUTHORIZED");
+
+        // Recovery: the message is redelivered and the consumer voids again, with
+        // the same reference. The provider must replay, not void a second time.
+        send(tripCancelled(tripId));
+        consumer.poll();
+
+        assertThat(status(paymentId)).isEqualTo("VOIDED");
+        assertThat(countRows("SELECT COUNT(*) FROM payment_operations WHERE operation = 'VOID'"))
+                .isEqualTo(1);
+
+        GatewayResult replay = gateway.voidAuthorization(reference);
+        assertThat(replay.isApproved()).isTrue();
+        assertThat(replay.getProviderTransactionId())
+                .as("same reference must replay the original provider operation")
+                .isEqualTo(first.getProviderTransactionId());
+    }
+
+    @Test
+    @DisplayName("6: authorization racing cancellation never ends AUTHORIZED and never captures")
+    void authorizationRacingCancellation() throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            for (int iteration = 0; iteration < 8; iteration++) {
+                UUID tripId = UUID.randomUUID();
+                UUID paymentId = UUID.fromString(post("/api/v1/payments", UUID.randomUUID().toString(),
+                        createBody(tripId, "1000.00", "AED")).getBody().get("id").asText());
+
+                String body = tripCancelled(tripId);
+                CountDownLatch start = new CountDownLatch(1);
+
+                Future<Integer> authorization = pool.submit(() -> {
+                    start.await();
+                    return authorize(paymentId, "tok_ok", UUID.randomUUID().toString())
+                            .getStatusCodeValue();
+                });
+                Future<?> cancellation = pool.submit(() -> {
+                    start.await();
+                    send(body);
+                    consumer.poll();
+                    return null;
+                });
+
+                start.countDown();
+                int authorizeStatus = authorization.get(30, TimeUnit.SECONDS);
+                cancellation.get(30, TimeUnit.SECONDS);
+
+                // A second poll in case the message landed after the first loop ran.
+                consumer.poll();
+
+                String finalStatus = status(paymentId);
+                assertThat(authorizeStatus).isIn(200, 409);
+                // Either the cancellation won (authorization refused) or the
+                // authorization won and was then voided. AUTHORIZED must not survive,
+                // because a later capture would charge a cancelled ride.
+                assertThat(finalStatus)
+                        .as("iteration %d left the payment %s", iteration, finalStatus)
+                        .isIn("VOIDED", "FAILED");
+
+                assertThat(countRows("SELECT COUNT(*) FROM ledger_journals WHERE payment_id = ?",
+                        paymentId)).isZero();
+                assertThat(countRows("SELECT COUNT(*) FROM payment_operations "
+                        + "WHERE payment_id = ? AND operation = 'VOID'", paymentId))
+                        .isLessThanOrEqualTo(1);
+            }
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Test

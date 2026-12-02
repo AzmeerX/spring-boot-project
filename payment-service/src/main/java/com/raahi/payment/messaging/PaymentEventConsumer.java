@@ -206,6 +206,12 @@ public class PaymentEventConsumer {
 
         PaymentCancellationHandler.Outcome outcome = cancellation.apply(
                 envelope, tripId, payment == null ? null : payment.getId(), voidResult);
+
+        if (outcome == PaymentCancellationHandler.Outcome.RETRY) {
+            // The authorization landed after we looked. Keep the message: the next
+            // attempt voids it instead of acknowledging a stranded authorization.
+            return false;
+        }
         log.info("payment_cancellation_handled eventId={} tripId={} outcome={}",
                 envelope.getEventId(), tripId, outcome);
         return true;

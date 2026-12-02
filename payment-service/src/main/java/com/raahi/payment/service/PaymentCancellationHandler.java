@@ -64,6 +64,18 @@ public class PaymentCancellationHandler {
         Payment payment = paymentId == null ? null
                 : payments.findByIdForUpdate(paymentId).orElse(null);
 
+        // The consumer decides "void or not" from a read taken before this
+        // transaction opened, and an authorization can win the race in between. In
+        // that case there is no provider answer to record and the funds are still
+        // held: acknowledging now would strand that authorization forever. Nothing
+        // is written (no inbox claim, no guard) so the message is retried, and the
+        // retry takes the AUTHORIZED path with a real void.
+        if (payment != null && payment.getStatus() == PaymentStatus.AUTHORIZED && voidResult == null) {
+            log.info("payment_cancellation_needs_void tripId={} paymentId={} (left on queue)",
+                    tripId, paymentId);
+            return Outcome.RETRY;
+        }
+
         if (!inbox.claim(envelope.getEventId(), envelope.getEventType(), tripId, now)) {
             log.info("payment_cancellation_duplicate eventId={} tripId={}",
                     envelope.getEventId(), tripId);
@@ -174,6 +186,8 @@ public class PaymentCancellationHandler {
         /** AUTHORIZED but the void has not been attempted/confirmed yet. */
         CONFLICT_PENDING_VOID,
         /** This event id was already consumed. */
-        DUPLICATE
+        DUPLICATE,
+        /** The payment became AUTHORIZED after the void decision: retry with a void. */
+        RETRY
     }
 }

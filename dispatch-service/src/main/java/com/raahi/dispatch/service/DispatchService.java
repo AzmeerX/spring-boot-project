@@ -123,6 +123,15 @@ public class DispatchService {
             // DRIVER_TAKEN / TRANSACTION_CONFLICT: this candidate is gone, try the next.
         }
 
+        // The candidate list was computed before the winners ran, so "no driver
+        // available" can simply mean "this trip already has one": a concurrent
+        // duplicate reserved the only free driver and committed first. Answer with
+        // that assignment rather than a 409 that contradicts the trip's own state.
+        Optional<Assignment> concurrent = assignments.findByTripId(tripId);
+        if (concurrent.isPresent()) {
+            return replayOrConflict(concurrent.get(), fingerprint);
+        }
+
         throw new NoDriverAvailableException(radiusKm, considered);
     }
 
