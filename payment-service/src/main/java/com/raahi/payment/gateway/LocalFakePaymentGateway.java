@@ -1,5 +1,6 @@
 package com.raahi.payment.gateway;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
@@ -37,6 +38,55 @@ public class LocalFakePaymentGateway implements PaymentGateway {
 
     private final Map<String, GatewayResult> results = new ConcurrentHashMap<>();
     private final Map<String, AtomicInteger> attempts = new ConcurrentHashMap<>();
+
+    /**
+     * Voids armed to fail for a specific provider reference.
+     *
+     * <p>A void has no card token to key off — the reference is the only input — so
+     * a failing void cannot be requested by the caller. These hooks let a test arm
+     * one deterministically. They are gated by a property that defaults to false and
+     * is only enabled in test configuration, so a running service can never be
+     * pushed into a decline.</p>
+     */
+    private final Map<String, GatewayResult> armedVoidFailures = new ConcurrentHashMap<>();
+    private final boolean failureInjectionEnabled;
+
+    public LocalFakePaymentGateway(
+            @Value("${raahi.payment.gateway.failure-injection-enabled:false}")
+                    boolean failureInjectionEnabled) {
+        this.failureInjectionEnabled = failureInjectionEnabled;
+    }
+
+    /** Arms the void for this reference to be declined by the provider. */
+    public void armVoidDecline(String providerReference) {
+        requireFailureInjection();
+        armedVoidFailures.put(providerReference,
+                GatewayResult.declined(providerReference, "VOID_DECLINED_BY_TEST"));
+    }
+
+    /** Arms the void for this reference to come back with an unknown outcome. */
+    public void armVoidUnknown(String providerReference) {
+        requireFailureInjection();
+        armedVoidFailures.put(providerReference, GatewayResult.unknown(providerReference));
+    }
+
+    public void clearArmedVoids() {
+        armedVoidFailures.clear();
+    }
+
+    /** How many times the provider was actually called for this reference. */
+    public int attempts(String providerReference) {
+        AtomicInteger count = attempts.get(providerReference);
+        return count == null ? 0 : count.get();
+    }
+
+    private void requireFailureInjection() {
+        if (!failureInjectionEnabled) {
+            throw new IllegalStateException(
+                    "Failure injection is disabled; set raahi.payment.gateway."
+                            + "failure-injection-enabled=true in test configuration");
+        }
+    }
 
     @Override
     public GatewayResult authorize(String providerReference,
@@ -89,6 +139,16 @@ public class LocalFakePaymentGateway implements PaymentGateway {
         GatewayResult replay = results.get(providerReference);
         if (replay != null) {
             return replay;
+        }
+        attempts.computeIfAbsent(providerReference, key -> new AtomicInteger()).incrementAndGet();
+
+        // An armed failure answers the same way every time and is deliberately not
+        // recorded in {@code results}: the provider's answer is a permanent
+        // rejection, so a retry must see the same decline rather than a success on
+        // the second attempt.
+        GatewayResult armed = armedVoidFailures.get(providerReference);
+        if (armed != null) {
+            return armed;
         }
         GatewayResult result = GatewayResult.approved(providerReference, transactionId(providerReference));
         results.put(providerReference, result);

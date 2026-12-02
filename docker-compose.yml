@@ -297,6 +297,8 @@ services:
       PAYMENT_DB_SCHEMA: ${PAYMENT_DB_SCHEMA:-payment}
       PAYMENT_DB_POOL_MAX_SIZE: ${PAYMENT_DB_POOL_MAX_SIZE:-10}
       PAYMENT_COMMISSION_RATE: ${PAYMENT_COMMISSION_RATE:-0.15}
+      # Test/development hook for the fake gateway; must stay false in any real run.
+      PAYMENT_GATEWAY_FAILURE_INJECTION: ${PAYMENT_GATEWAY_FAILURE_INJECTION:-false}
       # M4.2: consumes TripCompleted and captures the authorized payment.
       RAAHI_SQS_ENDPOINT: http://elasticmq:9324
       RAAHI_EVENT_HMAC_SECRET: ${RAAHI_EVENT_HMAC_SECRET:-raahi-local-dev-event-secret-0123456789}

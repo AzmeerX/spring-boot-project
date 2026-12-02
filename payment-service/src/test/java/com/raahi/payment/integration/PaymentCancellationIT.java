@@ -22,6 +22,7 @@ import java.util.concurrent.CountDownLatch;
 import com.raahi.payment.service.RequestFingerprint;
 import com.raahi.payment.gateway.PaymentGateway;
 import com.raahi.payment.gateway.GatewayResult;
+import com.raahi.payment.gateway.LocalFakePaymentGateway;
 import org.springframework.boot.test.context.SpringBootTest;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.GetQueueAttributesRequest;
@@ -41,7 +42,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "raahi.messaging.consumer-delay-ms=3600000",
         "raahi.messaging.consumer-initial-delay-ms=3600000",
-        "raahi.messaging.visibility-seconds=1"})
+        "raahi.messaging.visibility-seconds=1",
+        // Test-only: lets a test arm a provider refusal for one void. The default in
+        // application.yml is false, so a deployed service can never be armed.
+        "raahi.payment.gateway.failure-injection-enabled=true"})
 class PaymentCancellationIT extends AbstractPaymentIT {
 
     @Autowired
@@ -57,7 +61,7 @@ class PaymentCancellationIT extends AbstractPaymentIT {
     private PaymentEventConsumer consumer;
 
     @Autowired
-    private PaymentGateway gateway;
+    private LocalFakePaymentGateway gateway;
 
     @Autowired
     private PaymentTripCancellations cancellations;
@@ -327,6 +331,51 @@ class PaymentCancellationIT extends AbstractPaymentIT {
             }
         } finally {
             pool.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("void declined: durable outcome, payment stays AUTHORIZED, retries do not loop")
+    void declinedVoidIsRecordedAndBlocksAuthorization() {
+        UUID tripId = UUID.randomUUID();
+        UUID paymentId = UUID.fromString(post("/api/v1/payments", UUID.randomUUID().toString(),
+                createBody(tripId, "1000.00", "AED")).getBody().get("id").asText());
+        authorize(paymentId, "tok_ok", UUID.randomUUID().toString());
+
+        String reference = RequestFingerprint.operationReference(paymentId, "VOID");
+        gateway.armVoidDecline(reference);
+        try {
+            String body = tripCancelled(tripId);
+            send(body);
+            consumer.poll();
+
+            // The refusal is recorded as the outcome. The consumer did not assume the
+            // void worked, and did not leave the message cycling either: a declined
+            // void is a permanent answer, not a transient error.
+            assertThat(cancellations.outcomeOf(tripId)).isEqualTo("VOID_DECLINED");
+            assertThat(gateway.attempts(reference)).isEqualTo(1);
+            assertThat(queueTotal(queueUrl)).isZero();
+
+            // The HTTP view agrees: the funds are still held and cannot be spent.
+            JsonNode afterDecline = get("/api/v1/payments/" + paymentId).getBody();
+            assertThat(afterDecline.get("status").asText()).isEqualTo("AUTHORIZED");
+            assertThat(afterDecline.path("capturedAmount").asDouble(0.0)).isZero();
+            assertThat(authorize(paymentId, "tok_ok", UUID.randomUUID().toString())
+                    .getStatusCodeValue())
+                    .as("the guard blocks further authorization even though the void failed")
+                    .isEqualTo(409);
+            assertThat(status(paymentId)).isEqualTo("AUTHORIZED");
+
+            // Redelivery of the same event: the inbox absorbs it, so the provider is
+            // never asked to void a second time.
+            send(body);
+            consumer.poll();
+            assertThat(gateway.attempts(reference)).isEqualTo(1);
+            assertThat(status(paymentId)).isEqualTo("AUTHORIZED");
+            assertThat(countRows("SELECT COUNT(*) FROM ledger_journals WHERE payment_id = ?",
+                    paymentId)).isZero();
+        } finally {
+            gateway.clearArmedVoids();
         }
     }
 

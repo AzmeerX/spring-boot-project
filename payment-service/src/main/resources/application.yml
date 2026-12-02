@@ -85,6 +85,11 @@ raahi:
     # a network call; a real provider adapter would replace it behind the same
     # PaymentGateway interface without touching the domain.
     gateway: ${PAYMENT_GATEWAY:local-fake}
+    # Test/development hooks for the fake gateway: arms a void failure for a given
+    # provider reference so the decline path can be verified deterministically.
+    # Off by default; enabling it in a deployed configuration would let a caller
+    # force a decline, so it is only ever set by test configuration.
+    failure-injection-enabled: ${PAYMENT_GATEWAY_FAILURE_INJECTION:false}
 
   messaging:
     # Shared event secret; no default, so the service cannot start unable to verify.
