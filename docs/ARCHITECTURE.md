@@ -982,3 +982,72 @@ side of the race.
 | duplicate cancellation idempotent | `DispatchCancellationIT.duplicateCancellationIsIdempotent` |
 | full assigned-ride cancellation over HTTP | `M4_3EndToEndIT.assignedRideCancellation` |
 | cancelled-before-assignment cannot be paid | `M4_3EndToEndIT.cancellationBeforeAssignment` |
+
+---
+
+## 16. Internal request authentication (M4.4)
+
+The public API is open by design; `/internal/**` and `/ops/**` are not. Those
+endpoints move drivers and complete rides, so a caller has to prove it holds the
+shared signing secret on every request.
+
+### 16.1 What is signed
+
+```
+METHOD \n path?query \n timestamp \n nonce \n sha256hex(body)
+```
+
+Signed with HMAC-SHA256 and sent as `X-Raahi-Signature` alongside
+`X-Raahi-Timestamp` (epoch seconds) and `X-Raahi-Nonce` (one-time value).
+
+Every part that can change the meaning of a request is covered: the verb, the
+exact target, when it was made, a value used once, and the exact body bytes. A
+signature lifted from one endpoint cannot be replayed against another, and a body
+swapped in flight invalidates it. Signatures are compared with
+`MessageDigest.isEqual`, so a wrong value cannot be discovered byte by byte.
+
+### 16.2 Why 401 and 403 mean different things
+
+| Condition | Status | Code |
+|---|---|---|
+| headers missing | 401 | `MISSING_INTERNAL_SIGNATURE` |
+| signature does not match | 401 | `INVALID_INTERNAL_SIGNATURE` |
+| timestamp outside the window | 403 | `STALE_INTERNAL_REQUEST` |
+| nonce already used | 403 | `REPLAYED_INTERNAL_REQUEST` |
+
+401 says "you are not who you claim"; 403 says "this request is no longer
+valid". A caller can tell a clock problem from a key problem without reading
+logs.
+
+### 16.3 Fail-closed configuration
+
+`raahi.internal-auth.enabled` defaults to `true` and
+`raahi.internal-auth.secret` to empty; a `@PostConstruct` refuses to start when
+authentication is enabled with a secret shorter than 32 characters. The failure
+mode of a missing configuration is therefore "does not start", never "accepts
+anybody". The secret is read from `RAAHI_INTERNAL_AUTH_SECRET` and is never
+logged: rejections log the path, method, status and code only.
+
+### 16.4 Replay protection is per instance
+
+`ReplayCache` keeps nonces in a bounded, TTL'd map inside the process. With one
+instance that is sufficient. **With two or more instances behind a load
+balancer, a replay aimed at a different instance would pass** — the timestamp
+window (300 s by default) is the only remaining defence. Closing it properly
+means a shared store (the DynamoDB table the service already talks to, or the
+PostgreSQL instance) with the claim written before the request is served. That
+is deliberately deferred rather than faked with an in-memory "shared" cache.
+
+### 16.5 Bodies are re-served, not consumed
+
+The filter reads the body to hash it and then hands a wrapper downstream, so
+controllers still see the exact bytes. Reading without re-serving would break
+every POST on an internal endpoint in a way that looks like a binding bug.
+
+### 16.6 Callers
+
+* `InternalSigningInterceptor` in the dispatch suite and `InternalSigning` in the
+  trip E2E tests sign the same way the production filter verifies.
+* `scripts/smoke-test.sh` signs with OpenSSL from the same canonical string.
+* The E2E and smoke callers prove the implementation is not Java-specific: the
+  shell path exercises exactly the same bytes.

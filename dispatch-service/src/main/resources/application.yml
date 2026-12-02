@@ -47,6 +47,15 @@ info:
     milestone: M2
 
 raahi:
+  internal-auth:
+    # Service-to-service credentials for /internal/** and /ops/**. Enabling this
+    # without a secret fails startup on purpose; a service must never run able to
+    # accept requests from anybody.
+    enabled: ${RAAHI_INTERNAL_AUTH_ENABLED:true}
+    secret: ${RAAHI_INTERNAL_AUTH_SECRET:}
+    max-skew-seconds: ${RAAHI_INTERNAL_AUTH_MAX_SKEW:300}
+    nonce-ttl-seconds: ${RAAHI_INTERNAL_AUTH_NONCE_TTL:600}
+
   messaging:
     # Shared event secret; no default, so the service cannot start unsigned.
     hmac-secret: ${RAAHI_EVENT_HMAC_SECRET:}

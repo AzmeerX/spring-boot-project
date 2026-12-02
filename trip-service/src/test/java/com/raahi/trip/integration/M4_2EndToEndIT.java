@@ -37,7 +37,9 @@ class M4_2EndToEndIT {
     private static final long POLL_INTERVAL_MS = 250L;
     private static final String RIDER = "3f0c8f4e-24b0-4a4e-9f2a-4b1c9d7e5a11";
 
-    private final TestRestTemplate rest = new TestRestTemplate();
+    // Internal calls must be signed; public calls carry headers the server
+    // ignores, so one template is enough.
+    private final TestRestTemplate rest = InternalSigning.signedRestTemplate();
     private final String tripUrl = env("M4_E2E_TRIP_URL", "http://localhost:8080");
     private final String dispatchUrl = env("M4_E2E_DISPATCH_URL", "http://localhost:8081");
     private final String paymentUrl = env("M4_E2E_PAYMENT_URL", "http://localhost:8082");

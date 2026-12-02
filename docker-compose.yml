@@ -224,6 +224,7 @@ services:
       DISPATCH_OUTBOX_TABLE: ${DISPATCH_OUTBOX_TABLE:-raahi-dispatch-outbox}
       DISPATCH_INBOX_TABLE: ${DISPATCH_INBOX_TABLE:-raahi-dispatch-inbox}
       DISPATCH_CANCELLATIONS_TABLE: ${DISPATCH_CANCELLATIONS_TABLE:-raahi-dispatch-cancellations}
+      RAAHI_INTERNAL_AUTH_SECRET: ${RAAHI_INTERNAL_AUTH_SECRET:-raahi-local-internal-signing-secret-dev}
     depends_on:
       dynamodb:
         condition: service_healthy
@@ -266,6 +267,7 @@ services:
       DISPATCH_OUTBOX_TABLE: ${DISPATCH_TEST_OUTBOX_TABLE:-raahi-dispatch-test-outbox}
       DISPATCH_INBOX_TABLE: ${DISPATCH_TEST_INBOX_TABLE:-raahi-dispatch-test-inbox}
       DISPATCH_CANCELLATIONS_TABLE: ${DISPATCH_TEST_CANCELLATIONS_TABLE:-raahi-dispatch-test-cancellations}
+      RAAHI_INTERNAL_AUTH_SECRET: ${RAAHI_INTERNAL_AUTH_SECRET:-raahi-local-internal-signing-secret-dev}
     depends_on:
       dynamodb:
         condition: service_healthy
@@ -368,6 +370,8 @@ services:
       M4_E2E_TRIP_URL: http://trip-service:8080
       M4_E2E_DISPATCH_URL: http://dispatch-service:8081
       M4_E2E_PAYMENT_URL: http://payment-service:8082
+      # E2E drives /internal endpoints directly, so it signs like a caller.
+      M4_E2E_INTERNAL_SECRET: ${RAAHI_INTERNAL_AUTH_SECRET:-raahi-local-internal-signing-secret-dev}
     depends_on:
       trip-service:
         condition: service_healthy

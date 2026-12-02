@@ -54,6 +54,14 @@ Infrastructure running locally:
   `AssignmentCompleted`, the Trip Service completes the trip and emits
   `TripCompleted`, and the Payment Service captures the authorized payment by
   itself. Exactly one capture and one balanced ledger journal per trip.
+> **Internal authentication (M4.4)** — `/internal/**` and `/ops/**` require an
+> HMAC-signed request: `X-Raahi-Timestamp`, `X-Raahi-Nonce` and
+> `X-Raahi-Signature`. Unsigned calls get `401`, a reused nonce or an old
+> timestamp gets `403`. The public API is unchanged. See
+> [docs/ARCHITECTURE.md §16](docs/ARCHITECTURE.md). The secret comes from
+> `RAAHI_INTERNAL_AUTH_SECRET`; enabling authentication without a secret fails
+> startup rather than running open.
+
 * **Cancellation and compensation (M4.3)** — cancelling a trip emits
   `TripCancelled`, which releases the reserved driver in Dispatch and stops the
   payment in Payment. A trip cancelled before dispatch leaves a tombstone so a

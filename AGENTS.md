@@ -259,6 +259,15 @@ Concrete expectations when adding an endpoint:
   driver, so a driver left `AVAILABLE` by an earlier run can win the assignment
   and break an assertion of the form "my driver was chosen". Read
   `assignedDriverId` from the trip instead, or reset DynamoDB before the run.
+* **Internal calls must be signed.** `/internal/**` and `/ops/**` reject an
+  unsigned request with 401. New tests use `AbstractDispatchIT`'s `post/get/put`
+  helpers (they sign) or `InternalSigningInterceptor`; shell callers use
+  `prepare_signature` in `scripts/smoke-test.sh`. The canonical string is
+  `METHOD \n path?query \n timestamp \n nonce \n sha256hex(body)` — signing the
+  body before serialising it, or a path without the query, produces 401.
+* **`setInterceptors`, not `getInterceptors().add(...)`.** RestTemplate only
+  rebuilds its request factory inside the setter, so mutating the returned list
+  silently sends unsigned requests.
 * **Port 5432 may already be taken** by a local PostgreSQL. Change
   `POSTGRES_PORT` in `.env` if `docker compose up` reports a bind error.
 * **DynamoDB Local runs as root** in Compose because named volumes are created
