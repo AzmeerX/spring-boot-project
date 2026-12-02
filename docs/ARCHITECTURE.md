@@ -901,3 +901,84 @@ claimed anywhere.
 | Invalid HMAC rejected | `PaymentCaptureIT.invalidSignatureIsRejected` |
 | Unauthorized payment leaves the event on the queue | `PaymentCaptureIT.unauthorizedPaymentLeavesEventOnQueue` |
 | Full ride, HTTP only, capture never called | `M4_2EndToEndIT.fullRideToCapturedPayment` |
+
+---
+
+## 15. Cancellation and compensation (M4.3)
+
+Cancellation is the only flow that travels backwards through all three services,
+and it can arrive at any point in a ride's life. The rule is therefore not
+"cancel the trip" but "record precisely what this cancellation could and could
+not undo" — and no message is acknowledged until that record is durable.
+
+### 15.1 One event, two compensations
+
+The Trip Service writes `TripCancelled` (schema v6) into `trip_outbox` inside the
+same transaction that moves the trip to `CANCELLED`. The publisher fans it out to
+`raahi-dispatch-commands` and `raahi-payment-commands`. Neither consumer knows
+about the other, and neither is called synchronously.
+
+### 15.2 Dispatch: tombstone before reservation
+
+`TripRequested` and `TripCancelled` share a queue, so they can arrive in either
+order. The tombstone table `raahi-dispatch-cancellations` (key `tripId`) is what
+makes ordering irrelevant:
+
+* cancellation with no assignment → tombstone + inbox in one `TransactWriteItems`;
+* a later `TripRequested` reads the tombstone first and returns `CANCELLED`
+  without touching a driver;
+* cancellation of an `ASSIGNED` reservation → driver update (revision-guarded),
+  assignment update and inbox put in one transaction;
+* `ACCEPTED` assignment → conflict recorded, driver untouched.
+
+The availability index needs no separate write: the driver update already
+recomputes `availabilityKey`, so releasing the driver restores its place in the
+geospatial index by construction. A second write could leave a driver
+`AVAILABLE` but undiscoverable.
+
+### 15.3 Payment: guard before money
+
+`payment_trip_cancellations` (Flyway V3, key `trip_id`) answers two questions the
+event inbox cannot: *may a payment exist for this trip* and *may this
+authorization proceed*. Both HTTP paths (`POST /payments`, `POST
+/payments/{id}/authorize`) consult it and answer `409 TRIP_CANCELLED`.
+
+| Payment state | Cancellation does | Outcome |
+|---|---|---|
+| none | writes the guard | `NO_PAYMENT` |
+| `CREATED` | → `FAILED` | `PAYMENT_FAILED` |
+| `AUTHORIZED` | provider void, then → `VOIDED` | `VOIDED` |
+| `VOIDED` / `FAILED` / `REFUNDED` | nothing | recorded |
+| `CAPTURED` / `PARTIALLY_REFUNDED` | nothing reversed | `CONFLICT_CAPTURED` |
+
+`CREATED → FAILED` is deliberate: the state machine has no `CREATED → VOIDED`
+edge, because an unauthorized payment has no authorization to void.
+
+### 15.4 The window that remains by design
+
+Propagation is asynchronous, so a payment can be *created* in the milliseconds
+between the trip being cancelled and the guard being written. That window is
+closed for money, not for rows: the cancellation consumer fails or voids whatever
+payment it finds, and authorization is refused once the guard lands. No flow can
+end with money moved for a cancelled trip, which is the guarantee that matters.
+`M4_3EndToEndIT.cancellationBeforeAssignment` asserts exactly that, on either
+side of the race.
+
+### 15.5 Verified against real infrastructure
+
+| Scenario | Test |
+|---|---|
+| cancellation before the payment exists | `PaymentCancellationIT.cancellationBeforePaymentIsPersisted` |
+| creation and authorization blocked | `PaymentCancellationIT.guardBlocksCreateAndAuthorize`, `guardBlocksAuthorization` |
+| `CREATED → FAILED`, no ledger entries | `PaymentCancellationIT.createdPaymentFails` |
+| `AUTHORIZED → VOIDED` exactly once | `PaymentCancellationIT.authorizedPaymentIsVoidedOnce` |
+| captured → conflict, no reversal | `PaymentCancellationIT.capturedPaymentProducesConflict` |
+| tampered signature writes no guard | `PaymentCancellationIT.invalidSignatureIsRejected` |
+| commit then lost acknowledgement | `PaymentCancellationIT.commitBeforeDeleteIsAbsorbedOnRedelivery` |
+| tombstone before `TripRequested` | `DispatchCancellationIT.cancellationBeforeRequestLeavesTombstone` |
+| release: driver, revision, index, inbox | `DispatchCancellationIT.assignedReservationIsReleased` |
+| cancellation wins the reservation race | `DispatchCancellationIT.cancellationWinsRace` |
+| `ACCEPTED` never released | `DispatchCancellationIT.acceptedAssignmentIsNotReleased` |
+| duplicate cancellation idempotent | `DispatchCancellationIT.duplicateCancellationIsIdempotent` |
+| full assigned-ride cancellation over HTTP | `M4_3EndToEndIT.assignedRideCancellation` |
+| cancelled-before-assignment cannot be paid | `M4_3EndToEndIT.cancellationBeforeAssignment` |

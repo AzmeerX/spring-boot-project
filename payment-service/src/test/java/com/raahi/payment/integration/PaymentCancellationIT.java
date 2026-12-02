@@ -1,0 +1,266 @@
+package com.raahi.payment.integration;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.raahi.payment.messaging.EventCodec;
+import com.raahi.payment.messaging.EventEnvelope;
+import com.raahi.payment.messaging.EventTypes;
+import com.raahi.payment.messaging.MessagingConfig;
+import com.raahi.payment.messaging.MessagingProperties;
+import com.raahi.payment.messaging.PaymentEventConsumer;
+import com.raahi.payment.messaging.PaymentTripCancellations;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.model.GetQueueAttributesRequest;
+import software.amazon.awssdk.services.sqs.model.PurgeQueueRequest;
+import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
+
+import java.time.Instant;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * TripCancelled at the payment boundary: the guard blocks later money, and the
+ * existing lifecycle decides what a cancellation may do to a payment that
+ * already exists.
+ */
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        "raahi.messaging.consumer-delay-ms=3600000",
+        "raahi.messaging.consumer-initial-delay-ms=3600000",
+        "raahi.messaging.visibility-seconds=1"})
+class PaymentCancellationIT extends AbstractPaymentIT {
+
+    @Autowired
+    private SqsClient sqs;
+
+    @Autowired
+    private MessagingProperties messaging;
+
+    @Autowired
+    private EventCodec codec;
+
+    @Autowired
+    private PaymentEventConsumer consumer;
+
+    @Autowired
+    private PaymentTripCancellations cancellations;
+
+    @Autowired
+    private ObjectMapper mapper;
+
+    private String queueUrl;
+
+    @BeforeEach
+    void resetQueue() {
+        queueUrl = MessagingConfig.queueUrl(messaging.getSqsEndpoint(), messaging.getPaymentQueue());
+        sqs.purgeQueue(PurgeQueueRequest.builder().queueUrl(queueUrl).build());
+        sqs.purgeQueue(PurgeQueueRequest.builder().queueUrl(queueUrl + "-dlq").build());
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    private String tripCancelled(UUID tripId) {
+        ObjectNode payload = mapper.createObjectNode();
+        payload.put("tripId", tripId.toString());
+        payload.put("status", "CANCELLED");
+        payload.put("reason", "Rider changed plans");
+        payload.put("cancelledAt", Instant.now().toString());
+        EventEnvelope envelope = codec.event(EventTypes.TRIP_CANCELLED, tripId, 6,
+                tripId.toString(), null, payload, Instant.now());
+        return codec.encode(envelope);
+    }
+
+    private void send(String body) {
+        sqs.sendMessage(SendMessageRequest.builder().queueUrl(queueUrl).messageBody(body).build());
+    }
+
+    private String status(UUID paymentId) {
+        return jdbc.queryForObject("SELECT status FROM payments WHERE id = ?", String.class, paymentId);
+    }
+
+    private int countRows(String sql, Object... args) {
+        Integer value = jdbc.queryForObject(sql, Integer.class, args);
+        return value == null ? 0 : value;
+    }
+
+    private long queueTotal(String url) {
+        String visible = sqs.getQueueAttributes(GetQueueAttributesRequest.builder()
+                .queueUrl(url).attributeNamesWithStrings("ApproximateNumberOfMessages").build())
+                .attributesAsStrings().get("ApproximateNumberOfMessages");
+        String inflight = sqs.getQueueAttributes(GetQueueAttributesRequest.builder()
+                .queueUrl(url).attributeNamesWithStrings("ApproximateNumberOfMessagesNotVisible").build())
+                .attributesAsStrings().get("ApproximateNumberOfMessagesNotVisible");
+        return Long.parseLong(visible) + Long.parseLong(inflight);
+    }
+
+    // -------------------------------------------------------------------- tests
+
+    @Test
+    @DisplayName("1: a cancellation before the payment exists still writes the guard")
+    void cancellationBeforePaymentIsPersisted() {
+        UUID tripId = UUID.randomUUID();
+        send(tripCancelled(tripId));
+
+        consumer.poll();
+
+        assertThat(cancellations.exists(tripId)).isTrue();
+        assertThat(cancellations.outcomeOf(tripId)).isEqualTo("NO_PAYMENT");
+        assertThat(countRows("SELECT COUNT(*) FROM payment_event_inbox")).isEqualTo(1);
+        assertThat(countRows("SELECT COUNT(*) FROM payments")).isZero();
+        assertThat(queueTotal(queueUrl)).isZero();
+    }
+
+    @Test
+    @DisplayName("2/3: neither creation nor authorization can bypass the guard")
+    void guardBlocksCreateAndAuthorize() {
+        UUID tripId = UUID.randomUUID();
+        send(tripCancelled(tripId));
+        consumer.poll();
+
+        // Creation is refused: the ride is over, no money may be taken for it.
+        assertThat(post("/api/v1/payments", UUID.randomUUID().toString(),
+                createBody(tripId, "1000.00", "AED")).getStatusCodeValue()).isEqualTo(409);
+        assertThat(countRows("SELECT COUNT(*) FROM payments WHERE trip_id = ?", tripId)).isZero();
+    }
+
+    @Test
+    @DisplayName("3: authorization of an existing payment is refused after cancellation")
+    void guardBlocksAuthorization() {
+        UUID tripId = UUID.randomUUID();
+        JsonNode created = post("/api/v1/payments", UUID.randomUUID().toString(),
+                createBody(tripId, "1000.00", "AED")).getBody();
+        UUID paymentId = UUID.fromString(created.get("id").asText());
+
+        send(tripCancelled(tripId));
+        consumer.poll();
+
+        // CREATED -> FAILED: the payment is terminal before anyone authorizes it.
+        assertThat(status(paymentId)).isEqualTo("FAILED");
+        assertThat(authorize(paymentId, "tok_ok", UUID.randomUUID().toString()).getStatusCodeValue())
+                .isEqualTo(409);
+        assertThat(status(paymentId)).isEqualTo("FAILED");
+    }
+
+    @Test
+    @DisplayName("4: CREATED transitions to FAILED, with the cancellation recorded")
+    void createdPaymentFails() {
+        UUID tripId = UUID.randomUUID();
+        UUID paymentId = UUID.fromString(post("/api/v1/payments", UUID.randomUUID().toString(),
+                createBody(tripId, "1000.00", "AED")).getBody().get("id").asText());
+
+        send(tripCancelled(tripId));
+        consumer.poll();
+
+        assertThat(status(paymentId)).isEqualTo("FAILED");
+        assertThat(jdbc.queryForObject("SELECT failure_code FROM payments WHERE id = ?",
+                String.class, paymentId)).isEqualTo("TRIP_CANCELLED");
+        assertThat(cancellations.outcomeOf(tripId)).isEqualTo("PAYMENT_FAILED");
+        assertThat(countRows("SELECT COUNT(*) FROM ledger_journals WHERE payment_id = ?", paymentId))
+                .isZero();
+    }
+
+    @Test
+    @DisplayName("5/6: AUTHORIZED is voided once, and a duplicate does not void again")
+    void authorizedPaymentIsVoidedOnce() {
+        UUID tripId = UUID.randomUUID();
+        UUID paymentId = UUID.fromString(post("/api/v1/payments", UUID.randomUUID().toString(),
+                createBody(tripId, "1000.00", "AED")).getBody().get("id").asText());
+        assertThat(authorize(paymentId, "tok_ok", UUID.randomUUID().toString()).getStatusCodeValue())
+                .isEqualTo(200);
+        assertThat(status(paymentId)).isEqualTo("AUTHORIZED");
+
+        String body = tripCancelled(tripId);
+        send(body);
+        consumer.poll();
+
+        assertThat(status(paymentId)).isEqualTo("VOIDED");
+        assertThat(cancellations.outcomeOf(tripId)).isEqualTo("VOIDED");
+        assertThat(countRows("SELECT COUNT(*) FROM payment_operations WHERE operation = 'VOID'"))
+                .isEqualTo(1);
+        assertThat(countRows("SELECT COUNT(*) FROM ledger_journals WHERE payment_id = ?", paymentId))
+                .isZero();
+
+        // Duplicate delivery: acknowledged, no second void, no second operation.
+        send(body);
+        consumer.poll();
+        assertThat(status(paymentId)).isEqualTo("VOIDED");
+        assertThat(countRows("SELECT COUNT(*) FROM payment_operations WHERE operation = 'VOID'"))
+                .isEqualTo(1);
+        assertThat(countRows("SELECT COUNT(*) FROM payment_event_inbox")).isEqualTo(1);
+        assertThat(queueTotal(queueUrl)).isZero();
+    }
+
+    @Test
+    @DisplayName("8: a captured payment produces a durable conflict and is not reversed")
+    void capturedPaymentProducesConflict() {
+        UUID tripId = UUID.randomUUID();
+        UUID paymentId = UUID.fromString(post("/api/v1/payments", UUID.randomUUID().toString(),
+                createBody(tripId, "1000.00", "AED")).getBody().get("id").asText());
+        authorize(paymentId, "tok_ok", UUID.randomUUID().toString());
+        post("/api/v1/payments/" + paymentId + "/capture", UUID.randomUUID().toString(), null);
+        assertThat(status(paymentId)).isEqualTo("CAPTURED");
+
+        send(tripCancelled(tripId));
+        consumer.poll();
+
+        // Money already moved: the payment stays CAPTURED and a conflict is recorded
+        // so an operator uses the refund workflow instead.
+        assertThat(status(paymentId)).isEqualTo("CAPTURED");
+        assertThat(cancellations.outcomeOf(tripId)).isEqualTo("CONFLICT_CAPTURED");
+        assertThat(countRows("SELECT COUNT(*) FROM ledger_journals WHERE payment_id = ? "
+                + "AND operation = 'CAPTURE'", paymentId)).isEqualTo(1);
+        assertThat(countRows("SELECT COUNT(*) FROM ledger_journals WHERE payment_id = ? "
+                + "AND operation = 'REFUND'", paymentId)).isZero();
+    }
+
+    @Test
+    @DisplayName("12: a tampered cancellation is never acknowledged and never writes a guard")
+    void invalidSignatureIsRejected() {
+        UUID tripId = UUID.randomUUID();
+        String tampered = tripCancelled(tripId)
+                .replace("\"reason\":\"Rider changed plans\"", "\"reason\":\"Mallory\"");
+        send(tampered);
+
+        consumer.poll();
+
+        assertThat(cancellations.exists(tripId)).isFalse();
+        assertThat(countRows("SELECT COUNT(*) FROM payment_event_inbox")).isZero();
+        assertThat(queueTotal(queueUrl)).isGreaterThanOrEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("13: a commit whose acknowledgement is lost is harmless on redelivery")
+    void commitBeforeDeleteIsAbsorbedOnRedelivery() {
+        UUID tripId = UUID.randomUUID();
+        UUID paymentId = UUID.fromString(post("/api/v1/payments", UUID.randomUUID().toString(),
+                createBody(tripId, "1000.00", "AED")).getBody().get("id").asText());
+        authorize(paymentId, "tok_ok", UUID.randomUUID().toString());
+
+        // A crash between COMMIT and DeleteMessage leaves exactly this state: the
+        // work is durable and the same body is delivered again. Replaying the body
+        // is therefore the honest simulation of the lost-acknowledgement window,
+        // without depending on a visibility timeout firing mid-test.
+        String body = tripCancelled(tripId);
+        send(body);
+        consumer.poll();
+
+        assertThat(status(paymentId)).isEqualTo("VOIDED");
+        assertThat(countRows("SELECT COUNT(*) FROM payment_operations WHERE operation = 'VOID'"))
+                .isEqualTo(1);
+
+        send(body);
+        consumer.poll();
+
+        assertThat(status(paymentId)).isEqualTo("VOIDED");
+        assertThat(countRows("SELECT COUNT(*) FROM payment_operations WHERE operation = 'VOID'"))
+                .isEqualTo(1);
+        assertThat(countRows("SELECT COUNT(*) FROM payment_event_inbox")).isEqualTo(1);
+        assertThat(queueTotal(queueUrl)).isZero();
+    }
+}

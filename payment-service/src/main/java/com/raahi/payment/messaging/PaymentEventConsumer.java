@@ -6,6 +6,7 @@ import com.raahi.payment.gateway.GatewayOutcome;
 import com.raahi.payment.gateway.GatewayResult;
 import com.raahi.payment.gateway.PaymentGateway;
 import com.raahi.payment.repository.PaymentRepository;
+import com.raahi.payment.service.PaymentCancellationHandler;
 import com.raahi.payment.service.PaymentCaptureHandler;
 import com.raahi.payment.service.RequestFingerprint;
 import org.slf4j.Logger;
@@ -24,27 +25,19 @@ import java.util.List;
 import java.util.UUID;
 
 /**
- * Consumes TripCompleted and captures the matching authorized payment.
+ * Consumes the payment queue: {@code TripCompleted} captures, {@code TripCancelled}
+ * compensates.
  *
- * <p>Order of operations matters and is deliberate:</p>
- * <ol>
- *   <li>verify the signature and the contract (the codec does both);</li>
- *   <li>anchor the event to a payment by tripId and check currency and amount;</li>
- *   <li>call the provider <em>outside</em> any transaction, with a reference
- *       derived from the payment id — so a retried capture is the same provider
- *       operation, not a second charge;</li>
- *   <li>persist the capture, ledger, operation and inbox row in one transaction;</li>
- *   <li>delete the message only after that commit.</li>
- * </ol>
- *
- * <p>A provider call that returns no definite answer leaves the message on the
- * queue: the retry re-uses the identical provider reference and the recovery is
- * settled by the durable records, not by exactly-once delivery.</p>
+ * <p>Both paths follow the same shape — verify, find the payment, call the
+ * provider OUTSIDE any transaction, then persist everything in one transaction
+ * and delete the message only after it committed. The provider reference is
+ * derived from the payment id, so a retried call is the same provider operation
+ * rather than a second charge or a second void.</p>
  */
 @Component
-public class TripCompletedConsumer {
+public class PaymentEventConsumer {
 
-    private static final Logger log = LoggerFactory.getLogger(TripCompletedConsumer.class);
+    private static final Logger log = LoggerFactory.getLogger(PaymentEventConsumer.class);
 
     private final SqsClient sqs;
     private final MessagingProperties properties;
@@ -53,16 +46,18 @@ public class TripCompletedConsumer {
     private final PaymentEventInbox inbox;
     private final PaymentGateway gateway;
     private final PaymentCaptureHandler capture;
+    private final PaymentCancellationHandler cancellation;
     private final Clock clock;
 
-    public TripCompletedConsumer(SqsClient sqs,
-                                 MessagingProperties properties,
-                                 EventCodec codec,
-                                 PaymentRepository payments,
-                                 PaymentEventInbox inbox,
-                                 PaymentGateway gateway,
-                                 PaymentCaptureHandler capture,
-                                 Clock clock) {
+    public PaymentEventConsumer(SqsClient sqs,
+                                MessagingProperties properties,
+                                EventCodec codec,
+                                PaymentRepository payments,
+                                PaymentEventInbox inbox,
+                                PaymentGateway gateway,
+                                PaymentCaptureHandler capture,
+                                PaymentCancellationHandler cancellation,
+                                Clock clock) {
         this.sqs = sqs;
         this.properties = properties;
         this.codec = codec;
@@ -70,6 +65,7 @@ public class TripCompletedConsumer {
         this.inbox = inbox;
         this.gateway = gateway;
         this.capture = capture;
+        this.cancellation = cancellation;
         this.clock = clock;
     }
 
@@ -111,14 +107,21 @@ public class TripCompletedConsumer {
     /** @return true when the message has been fully handled and may be deleted */
     private boolean handle(String body) {
         EventEnvelope envelope = codec.decode(body);
+        UUID tripId = UUID.fromString(requireText(envelope, "tripId"));
 
+        if (EventTypes.TRIP_CANCELLED.equals(envelope.getEventType())) {
+            return handleCancelled(envelope, tripId);
+        }
         if (!EventTypes.TRIP_COMPLETED.equals(envelope.getEventType())) {
             throw new InvalidEventException("Unsupported eventType " + envelope.getEventType()
                     + " on the payment queue");
         }
+        return handleCompleted(envelope, tripId);
+    }
 
-        UUID tripId = UUID.fromString(requireText(envelope, "tripId"));
+    // ----------------------------------------------------------------- capture
 
+    private boolean handleCompleted(EventEnvelope envelope, UUID tripId) {
         if (inbox.contains(envelope.getEventId())) {
             log.info("payment_event_duplicate eventId={} tripId={}", envelope.getEventId(), tripId);
             return true;
@@ -138,7 +141,6 @@ public class TripCompletedConsumer {
         if (status == PaymentStatus.CAPTURED
                 || status == PaymentStatus.PARTIALLY_REFUNDED
                 || status == PaymentStatus.REFUNDED) {
-            // The money already moved for this trip: record and acknowledge.
             capture.recordNotCapturable(envelope, tripId, payment.getId(), "ALREADY_CAPTURED");
             return true;
         }
@@ -150,7 +152,6 @@ public class TripCompletedConsumer {
             return false;
         }
         if (status != PaymentStatus.AUTHORIZED) {
-            // FAILED / VOIDED: capture is impossible and retrying cannot help.
             capture.recordNotCapturable(envelope, tripId, payment.getId(),
                     "NOT_CAPTURABLE:" + status.name());
             log.warn("payment_not_capturable paymentId={} status={} eventId={}",
@@ -163,8 +164,6 @@ public class TripCompletedConsumer {
                 payment.getAmount(), payment.getCurrency());
 
         if (result.getOutcome() == GatewayOutcome.UNKNOWN) {
-            // No definite answer: do not touch financial state, retry the same
-            // provider reference so the provider replays rather than re-charges.
             log.warn("payment_capture_unknown paymentId={} providerRef={} (left on queue)",
                     payment.getId(), providerReference);
             return false;
@@ -177,12 +176,45 @@ public class TripCompletedConsumer {
         return true;
     }
 
+    // ------------------------------------------------------------ cancellation
+
     /**
-     * The event must describe the payment it claims to pay for.
-     *
-     * <p>A currency or amount mismatch is a contract violation, not something to
-     * "fix up" by capturing anyway: it would book money the rider never
-     * authorized.</p>
+     * A cancellation is never left unrecorded: even "no payment exists" writes a
+     * durable guard, so a payment created a second later cannot be authorized.
+     */
+    private boolean handleCancelled(EventEnvelope envelope, UUID tripId) {
+        if (inbox.contains(envelope.getEventId())) {
+            log.info("payment_cancellation_duplicate eventId={} tripId={}",
+                    envelope.getEventId(), tripId);
+            return true;
+        }
+
+        Payment payment = payments.findByTripId(tripId).orElse(null);
+        GatewayResult voidResult = null;
+
+        if (payment != null && payment.getStatus() == PaymentStatus.AUTHORIZED) {
+            String providerReference = RequestFingerprint.operationReference(payment.getId(), "VOID");
+            voidResult = gateway.voidAuthorization(providerReference);
+            if (voidResult.getOutcome() == GatewayOutcome.UNKNOWN) {
+                // No definite answer: do not change financial state. The retry uses
+                // the same reference, so the provider replays rather than re-voids.
+                log.warn("payment_void_unknown paymentId={} providerRef={} (left on queue)",
+                        payment.getId(), providerReference);
+                return false;
+            }
+        }
+
+        PaymentCancellationHandler.Outcome outcome = cancellation.apply(
+                envelope, tripId, payment == null ? null : payment.getId(), voidResult);
+        log.info("payment_cancellation_handled eventId={} tripId={} outcome={}",
+                envelope.getEventId(), tripId, outcome);
+        return true;
+    }
+
+    /**
+     * The completion event must describe the payment it claims to pay for: a
+     * currency or amount mismatch is a contract violation, not something to
+     * reconcile silently.
      */
     private void verifyIdentity(EventEnvelope envelope, Payment payment) {
         String currency = requireText(envelope, "currency");

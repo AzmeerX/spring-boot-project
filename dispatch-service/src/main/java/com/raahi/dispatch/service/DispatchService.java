@@ -18,6 +18,7 @@ import com.raahi.dispatch.domain.exception.AssignmentNotFoundException;
 import com.raahi.dispatch.domain.exception.ConcurrentUpdateException;
 import com.raahi.dispatch.domain.exception.DriverNotFoundException;
 import com.raahi.dispatch.domain.exception.InvalidAssignmentStateException;
+import com.raahi.dispatch.domain.exception.InvalidDriverStateException;
 import com.raahi.dispatch.domain.exception.NoDriverAvailableException;
 import com.raahi.dispatch.repository.AssignmentRepository;
 import com.raahi.dispatch.repository.DriverRepository;
@@ -143,6 +144,14 @@ public class DispatchService {
             return DispatchWorkflowOutcome.DUPLICATE;
         }
 
+        // The rider may have cancelled before this command was processed. The
+        // tombstone is the durable record; without this check a late TripRequested
+        // would reserve a driver for a trip that no longer exists.
+        if (assignments.isCancelled(tripId)) {
+            assignments.recordInbox(eventId, EventTypes.TRIP_REQUESTED);
+            return DispatchWorkflowOutcome.CANCELLED;
+        }
+
         BigDecimal radiusKm = nearby.resolveRadius(requestedRadiusKm);
         String fingerprint = RequestFingerprint.of(tripId, pickup, radiusKm);
 
@@ -185,6 +194,69 @@ public class DispatchService {
                 tripId, radiusKm, considered, correlationId, eventId, Instant.now(clock));
         boolean recorded = assignments.recordUnavailable(eventId, EventTypes.TRIP_REQUESTED, unavailable);
         return recorded ? DispatchWorkflowOutcome.UNAVAILABLE : DispatchWorkflowOutcome.DUPLICATE;
+    }
+
+    /**
+     * Applies a TripCancelled event exactly once and records what it did.
+     *
+     * <p>Four cases, each with a durable outcome:</p>
+     * <ul>
+     *   <li>no assignment — tombstone + inbox in one transaction, so a late
+     *       TripRequested finds the trip cancelled instead of reserving;</li>
+     *   <li>ASSIGNED — driver released, assignment cancelled, inbox, one
+     *       transaction, guarded by the driver revision;</li>
+     *   <li>already CANCELLED — inbox only, acknowledged as a duplicate;</li>
+     *   <li>ACCEPTED/COMPLETED — the driver is occupied or the ride is over, so
+     *       an ordinary cancellation must not release it. The conflict is
+     *       recorded and acknowledged instead of being retried forever.</li>
+     * </ul>
+     */
+    public CancellationOutcome cancelForEvent(UUID tripId, String eventId, String reason) {
+        for (int attempt = 0; attempt < TRANSITION_ATTEMPTS; attempt++) {
+            if (assignments.isCancelled(tripId) || assignments.inboxContains(eventId)) {
+                return CancellationOutcome.ALREADY_RECORDED;
+            }
+
+            Optional<Assignment> existing = assignments.findByTripId(tripId);
+            if (!existing.isPresent()) {
+                return assignments.recordCancellation(tripId, eventId,
+                        EventTypes.TRIP_CANCELLED, reason, Instant.now(clock));
+            }
+
+            Assignment assignment = existing.get();
+            if (assignment.getStatus() == AssignmentStatus.CANCELLED) {
+                assignments.recordInbox(eventId, EventTypes.TRIP_CANCELLED);
+                return CancellationOutcome.ALREADY_CANCELLED;
+            }
+            if (assignment.getStatus() != AssignmentStatus.ASSIGNED) {
+                return assignments.recordCancellationConflict(tripId, eventId,
+                        EventTypes.TRIP_CANCELLED, reason, assignment.getStatus().name(),
+                        Instant.now(clock));
+            }
+
+            Driver driver = drivers.findById(assignment.getDriverId())
+                    .orElseThrow(() -> new DriverNotFoundException(assignment.getDriverId()));
+
+            Instant now = Instant.now(clock);
+            Assignment cancelled = assignment.copy();
+            cancelled.cancel(now);
+
+            Driver released = driver.copy();
+            released.release(tripId, now);
+
+            TransitionOutcome outcome = assignments.cancelReservation(
+                    assignment, driver, cancelled, released, eventId, EventTypes.TRIP_CANCELLED);
+
+            if (outcome == TransitionOutcome.APPLIED) {
+                return CancellationOutcome.RESERVATION_CANCELLED;
+            }
+            // ASSIGNMENT_CONFLICT: the assignment moved on since we read it — the
+            // next iteration re-reads and decides (usually "already cancelled").
+            // DRIVER_CONFLICT: the driver's revision moved; the snapshot is stale.
+        }
+        throw new ConcurrentUpdateException(
+                "Trip " + tripId + " cancellation could not be applied: the assignment kept"
+                        + " changing concurrently; retry");
     }
 
     private OutboxMessage driverAssignedMessage(Assignment assignment,
@@ -351,7 +423,18 @@ public class DispatchService {
             assignmentStep.accept(now, updatedAssignment);
 
             Driver updatedDriver = driver.copy();
-            driverStep.accept(now, updatedDriver);
+            try {
+                driverStep.accept(now, updatedDriver);
+            } catch (InvalidDriverStateException e) {
+                // The driver moved under us — released by a concurrent duplicate of
+                // this very operation, or engaged elsewhere. The snapshot the plan
+                // was built from is stale, so this is a lost race, not a verdict:
+                // re-read and re-plan. If the assignment has since reached the
+                // target, the next iteration replays it (a duplicate completion
+                // must answer with the completed state, not a 409); otherwise the
+                // loop exhausts into a conflict rather than guessing.
+                continue;
+            }
 
             // The event describes the state this transaction is about to persist,
             // and is written inside that same transaction: the lifecycle change and

@@ -1,7 +1,9 @@
 # Event contracts — Raahi M4.1
 
 Status: **implemented and verified** in M4.1 for `TripRequested`,
-`DriverAssigned` and `DispatchUnavailable`. Payment events are M4.2 and are not
+`DriverAssigned`, `DispatchUnavailable`, `AssignmentAccepted`,
+`AssignmentCompleted`, `TripCompleted` and `TripCancelled`. Everything below is
+verified by tests that ran against real infrastructure. Payment events are M4.2 and are not
 produced or consumed yet.
 
 All service-to-service messaging goes through ElasticMQ (SQS protocol). No
@@ -142,6 +144,36 @@ contract violation, not something to reconcile silently.
 
 There is no consumer for it yet, so emitting it would add an outbox, a queue and a
 DLQ with no guarantee attached. It is M4.3 work (settlement reconciliation).
+
+### 2.8 `TripCancelled` — schema version 6 (M4.3)
+
+Emitted by the Trip Service in the same transaction that cancels the trip, and
+fanned out to **both** `raahi-dispatch-commands` and `raahi-payment-commands`.
+
+```json
+{
+  "tripId": "4b04141b-d646-41d1-b587-3d7b2bc6f6ba",
+  "status": "CANCELLED",
+  "previousStatus": "DRIVER_ASSIGNED",
+  "reason": "Rider no longer needs the ride",
+  "cancelledAt": "2026-12-01T12:00:00Z"
+}
+```
+
+Two consumers, two different compensations, one event:
+
+* **Dispatch** records a tombstone (`raahi-dispatch-cancellations`, key `tripId`)
+  so a late `TripRequested` reserves nobody, releases an `ASSIGNED` reservation
+  atomically with the inbox row, and records a conflict for `ACCEPTED` /
+  `COMPLETED` assignments instead of touching an occupied driver.
+* **Payment** records a guard (`payment_trip_cancellations`, key `trip_id`) that
+  refuses any later creation or authorization, fails a `CREATED` payment, voids
+  an `AUTHORIZED` one through the provider abstraction, and records a conflict
+  for captured money.
+
+`causationId` is the cancellation command's request id, so a trip's whole
+cancellation is traceable from the HTTP call. The event is never emitted for a
+`COMPLETED` trip: the trip state machine rejects the cancellation first.
 
 ## 3. Compatibility rules
 

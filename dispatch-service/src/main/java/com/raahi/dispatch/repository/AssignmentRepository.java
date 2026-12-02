@@ -2,6 +2,7 @@ package com.raahi.dispatch.repository;
 
 import com.raahi.dispatch.domain.Assignment;
 import com.raahi.dispatch.domain.Driver;
+import com.raahi.dispatch.service.CancellationOutcome;
 
 import java.util.Optional;
 import java.util.UUID;
@@ -81,4 +82,44 @@ public interface AssignmentRepository {
                                       Assignment updated,
                                       Driver updatedDriver,
                                       OutboxMessage event);
+
+    /**
+     * True when a TripCancelled tombstone exists for this trip.
+     *
+     * <p>Checked before any reservation so a late TripRequested cannot dispatch a
+     * trip the rider already cancelled.</p>
+     */
+    boolean isCancelled(UUID tripId);
+
+    /**
+     * Releases an ASSIGNED reservation: driver AVAILABLE, assignment CANCELLED,
+     * inbox recorded — one transaction, guarded by the driver revision.
+     */
+    TransitionOutcome cancelReservation(Assignment expected,
+                                          Driver expectedDriver,
+                                          Assignment updated,
+                                          Driver updatedDriver,
+                                          String inboxEventId,
+                                          String eventType);
+    /**
+     * No assignment existed: writes the tombstone and the inbox row together.
+     * Never partial — a tombstone without an inbox row would be re-processed, and
+     * an inbox row without a tombstone would let a late TripRequested dispatch.
+     */
+    CancellationOutcome recordCancellation(UUID tripId,
+                                           String inboxEventId,
+                                           String eventType,
+                                           String reason,
+                                           java.time.Instant now);
+
+    /**
+     * The driver was already engaged. Records the conflict and the inbox row
+     * together so the outcome is durable and the message can be acknowledged.
+     */
+    CancellationOutcome recordCancellationConflict(UUID tripId,
+                                                   String inboxEventId,
+                                                   String eventType,
+                                                   String reason,
+                                                   String assignmentStatus,
+                                                   java.time.Instant now);
 }

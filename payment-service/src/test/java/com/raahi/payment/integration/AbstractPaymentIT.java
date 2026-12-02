@@ -37,7 +37,8 @@ abstract class AbstractPaymentIT {
     @BeforeEach
     void cleanDatabase() {
         jdbc.execute("TRUNCATE TABLE ledger_entries, ledger_journals, refunds, "
-                + "payment_operations, payment_event_inbox, payments CASCADE");
+                + "payment_operations, payment_event_inbox, payment_trip_cancellations, "
+                + "payments CASCADE");
     }
 
     protected ResponseEntity<JsonNode> post(String path, String idempotencyKey, String body) {

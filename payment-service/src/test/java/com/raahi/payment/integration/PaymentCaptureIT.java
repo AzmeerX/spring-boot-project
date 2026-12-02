@@ -10,7 +10,7 @@ import com.raahi.payment.messaging.EventEnvelope;
 import com.raahi.payment.messaging.EventTypes;
 import com.raahi.payment.messaging.MessagingConfig;
 import com.raahi.payment.messaging.MessagingProperties;
-import com.raahi.payment.messaging.TripCompletedConsumer;
+import com.raahi.payment.messaging.PaymentEventConsumer;
 import com.raahi.payment.service.PaymentCaptureHandler;
 import com.raahi.payment.service.RequestFingerprint;
 import org.junit.jupiter.api.BeforeEach;
@@ -56,7 +56,7 @@ class PaymentCaptureIT extends AbstractPaymentIT {
     private EventCodec codec;
 
     @Autowired
-    private TripCompletedConsumer consumer;
+    private PaymentEventConsumer consumer;
 
     @Autowired
     private PaymentCaptureHandler handler;

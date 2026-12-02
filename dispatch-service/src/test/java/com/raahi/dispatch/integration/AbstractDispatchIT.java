@@ -57,6 +57,8 @@ abstract class AbstractDispatchIT {
                 properties.getDynamoDb().getOutboxTable(), "eventId");
         DynamoDbTestSupport.clearTable(dynamoDbClient,
                 properties.getDynamoDb().getInboxTable(), "eventId");
+        DynamoDbTestSupport.clearTable(dynamoDbClient,
+                properties.getDynamoDb().getCancellationsTable(), "tripId");
     }
 
     // ------------------------------------------------------------------ HTTP

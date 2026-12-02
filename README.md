@@ -54,6 +54,12 @@ Infrastructure running locally:
   `AssignmentCompleted`, the Trip Service completes the trip and emits
   `TripCompleted`, and the Payment Service captures the authorized payment by
   itself. Exactly one capture and one balanced ledger journal per trip.
+* **Cancellation and compensation (M4.3)** — cancelling a trip emits
+  `TripCancelled`, which releases the reserved driver in Dispatch and stops the
+  payment in Payment. A trip cancelled before dispatch leaves a tombstone so a
+  late `TripRequested` cannot reserve anyone; an `ACCEPTED` driver is never
+  released by an ordinary cancellation, and captured money is never reversed
+  automatically — both produce durable conflict records instead.
 
 ---
 

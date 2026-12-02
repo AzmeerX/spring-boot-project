@@ -9,6 +9,8 @@ import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -51,8 +53,6 @@ public class OutboxPublisher {
         if (!properties.isEnabled()) {
             return;
         }
-        String dispatchQueueUrl = MessagingConfig.queueUrl(properties.getSqsEndpoint(), properties.getDispatchQueue());
-        String paymentQueueUrl = MessagingConfig.queueUrl(properties.getSqsEndpoint(), properties.getPaymentQueue());
         List<OutboxStore.ClaimedEvent> claimed;
         try {
             claimed = store.claim(properties.getPublisherBatchSize(),
@@ -63,21 +63,23 @@ public class OutboxPublisher {
         }
 
         for (OutboxStore.ClaimedEvent event : claimed) {
-            // One outbox, several destinations: dispatch receives trip lifecycle
-            // commands, payment receives TripCompleted. Routing is by event type so
-            // a new consumer needs no new table.
-            boolean forPayment = EventTypes.TRIP_COMPLETED.equals(event.getEventType());
-            String queueUrl = forPayment ? paymentQueueUrl : dispatchQueueUrl;
-            String queueName = forPayment ? properties.getPaymentQueue() : properties.getDispatchQueue();
+            // One outbox, three destinations. TripCompleted is the payment trigger;
+            // TripCancelled must reach BOTH consumers (Dispatch releases the driver
+            // and records a tombstone, Payment voids or refuses), so it is published
+            // to both queues with the same eventId — each consumer deduplicates in
+            // its own inbox. Anything else is a dispatch command.
+            List<String> destinations = destinationsFor(event.getEventType());
             try {
-                sqs.sendMessage(SendMessageRequest.builder()
-                        .queueUrl(queueUrl)
-                        .messageBody(event.getEnvelope())
-                        .build());
+                for (String destination : destinations) {
+                    sqs.sendMessage(SendMessageRequest.builder()
+                            .queueUrl(MessagingConfig.queueUrl(properties.getSqsEndpoint(), destination))
+                            .messageBody(event.getEnvelope())
+                            .build());
+                }
                 store.markPublished(event.getId(), Instant.now(clock));
                 metrics.published();
-                log.info("outbox_published eventId={} type={} queue={}",
-                        event.getEventId(), event.getEventType(), queueName);
+                log.info("outbox_published eventId={} type={} queues={}",
+                        event.getEventId(), event.getEventType(), destinations);
             } catch (RuntimeException e) {
                 int attempts = event.getAttempts() + 1;
                 long backoff = Math.min(MAX_BACKOFF_MS, 500L * (1L << Math.min(attempts, 6)));
@@ -88,5 +90,19 @@ public class OutboxPublisher {
                         event.getEventId(), attempts, backoff, e.getMessage());
             }
         }
+    }
+
+    /**
+     * Queue names for one event type. TripCancelled fans out to two consumers;
+     * every other event has exactly one destination.
+     */
+    List<String> destinationsFor(String eventType) {
+        if (EventTypes.TRIP_COMPLETED.equals(eventType)) {
+            return Collections.singletonList(properties.getPaymentQueue());
+        }
+        if (EventTypes.TRIP_CANCELLED.equals(eventType)) {
+            return Arrays.asList(properties.getDispatchQueue(), properties.getPaymentQueue());
+        }
+        return Collections.singletonList(properties.getDispatchQueue());
     }
 }

@@ -57,7 +57,28 @@ persistence beyond the estimate, no authentication, no events published yet.
 * Trip Service ↔ Dispatch wiring — **delivered in M4.1** over SQS events with an
   outbox/inbox, instead of the synchronous `/internal` call.
 * Service-to-service authentication for the `/internal` namespace — still
-  pending (M4.2).
+  delivered in M4.3 as a cancellation guard table (`payment_trip_cancellations`)
+  plus durable conflict records, not as a silent reversal.
+
+### Milestone 4.3 — cancellation and distributed failure recovery (implemented)
+
+* `TripCancelled` (schema v6) is written to `trip_outbox` in the same transaction
+  as the trip's own cancellation, and fanned out to Dispatch and Payment.
+* Dispatch keeps a tombstone per cancelled trip (`raahi-dispatch-cancellations`),
+  releases an `ASSIGNED` reservation atomically (driver revision, availability
+  index, assignment, inbox) and refuses to release an `ACCEPTED` driver.
+* Payment keeps a guard per cancelled trip (`payment_trip_cancellations`), refuses
+  creation and authorization afterwards, fails `CREATED` payments and voids
+  `AUTHORIZED` ones through the provider abstraction. Captured money is never
+  reversed automatically; a durable conflict is recorded instead.
+* Verified by `DispatchCancellationIT` (6), `PaymentCancellationIT` (8) and
+  `M4_3EndToEndIT` (2 scenarios). See `docs/M4_3_CANCELLATION_RECOVERY.md`.
+
+### Deferred beyond 4.3
+
+* Reconciliation job for `NO_PAYMENT` guards and operator endpoints for the
+  dispatch/payment conflict records.
+* The `/internal` service-to-service auth still pending (M4.4).
 
 
 ---

@@ -3,6 +3,7 @@ package com.raahi.dispatch.messaging;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.raahi.dispatch.domain.GeoPoint;
 import com.raahi.dispatch.repository.AssignmentRepository;
+import com.raahi.dispatch.service.CancellationOutcome;
 import com.raahi.dispatch.service.DispatchService;
 import com.raahi.dispatch.service.DispatchWorkflowOutcome;
 import org.slf4j.Logger;
@@ -75,12 +76,20 @@ public class DispatchEventConsumer {
         for (Message message : response.messages()) {
             try {
                 EventEnvelope envelope = codec.decode(message.body());
-                if (!EventTypes.TRIP_REQUESTED.equals(envelope.getEventType())) {
-                    throw new InvalidEventException("Unexpected eventType " + envelope.getEventType());
-                }
                 UUID tripId = requiredUuid(envelope.getPayload(), "tripId");
                 if (!tripId.toString().equals(envelope.getAggregateId())) {
                     throw new InvalidEventException("aggregateId does not match payload.tripId");
+                }
+
+                // Two commands share this queue: TripRequested dispatches, and
+                // TripCancelled compensates. Ordering is not guaranteed, so both
+                // paths must be safe to apply in either order.
+                if (EventTypes.TRIP_CANCELLED.equals(envelope.getEventType())) {
+                    handleCancellation(queueUrl, message, envelope, tripId);
+                    continue;
+                }
+                if (!EventTypes.TRIP_REQUESTED.equals(envelope.getEventType())) {
+                    throw new InvalidEventException("Unexpected eventType " + envelope.getEventType());
                 }
                 GeoPoint pickup = new GeoPoint(
                         requiredDecimal(envelope.getPayload(), "pickupLatitude"),
@@ -109,6 +118,11 @@ public class DispatchEventConsumer {
                     case UNAVAILABLE:
                         metrics.processed();
                         break;
+                    case CANCELLED:
+                        // The tombstone absorbed a command for an already-cancelled
+                        // trip: consumed, nothing reserved, nothing emitted.
+                        metrics.processed();
+                        break;
                     default:
                         metrics.processed();
                 }
@@ -125,6 +139,41 @@ public class DispatchEventConsumer {
                         message.messageId(), e.getMessage());
             }
         }
+    }
+
+    /**
+     * One TripCancelled delivery.
+     *
+     * <p>The outcome is always recorded durably before the message is deleted — a
+     * cancellation that must not release an occupied driver still leaves a
+     * conflict record instead of vanishing.</p>
+     */
+    private void handleCancellation(String queueUrl, Message message,
+                                    EventEnvelope envelope, UUID tripId) {
+        if (assignments.inboxContains(envelope.getEventId())) {
+            metrics.duplicate();
+            delete(queueUrl, message);
+            return;
+        }
+
+        String reason = envelope.getPayload().path("reason").asText(null);
+        CancellationOutcome outcome = dispatch.cancelForEvent(tripId, envelope.getEventId(), reason);
+
+        if (outcome == CancellationOutcome.CONFLICT_IN_PROGRESS
+                || outcome == CancellationOutcome.CONFLICT_COMPLETED) {
+            log.warn("trip_cancellation_conflict tripId={} outcome={} eventId={}",
+                    tripId, outcome, envelope.getEventId());
+        } else if (outcome == CancellationOutcome.ALREADY_RECORDED
+                || outcome == CancellationOutcome.ALREADY_CANCELLED) {
+            metrics.duplicate();
+            log.info("trip_cancellation_duplicate tripId={} outcome={} eventId={}",
+                    tripId, outcome, envelope.getEventId());
+        } else {
+            metrics.processed();
+            log.info("trip_cancelled tripId={} outcome={} eventId={} correlationId={}",
+                    tripId, outcome, envelope.getEventId(), envelope.getCorrelationId());
+        }
+        delete(queueUrl, message);
     }
 
     private void delete(String queueUrl, Message message) {

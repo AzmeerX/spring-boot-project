@@ -35,6 +35,9 @@ import java.util.UUID;
 @Service
 public class TripService {
 
+    /** Terminal slot in the trip-scoped event sequence (1..5 are the lifecycle). */
+    private static final int TRIP_CANCELLED_VERSION = 6;
+
     private final TripRepository tripRepository;
     private final FareCalculator fareCalculator;
     private final IdempotencyGuard idempotencyGuard;
@@ -136,7 +139,30 @@ public class TripService {
     public Trip cancelTrip(UUID tripId, String reason) {
         Trip trip = tripRepository.findById(tripId)
                 .orElseThrow(() -> new TripNotFoundException(tripId));
-        trip.cancel(reason, Instant.now(clock));
+        Instant now = Instant.now(clock);
+
+        // Throws (409) for a terminal trip, so the outbox row below is only written
+        // when the cancellation actually happened. A repeated request therefore has
+        // no business effect and emits no second event.
+        trip.cancel(reason, now);
+
+        ObjectNode payload = objectMapper.createObjectNode();
+        payload.put("tripId", trip.getId().toString());
+        payload.put("riderId", trip.getRiderId().toString());
+        if (trip.getAssignedDriverId() != null) {
+            payload.put("driverId", trip.getAssignedDriverId().toString());
+        }
+        payload.put("status", trip.getStatus().name());
+        payload.put("reason", reason == null ? "" : reason);
+        payload.put("cancelledAt", trip.getCancelledAt().toString());
+
+        // Cancellation is the terminal fact about this trip, so it gets the last
+        // slot in the trip-scoped sequence. `causationId` is null: the rider's
+        // request is the cause, and it has no event of its own.
+        EventEnvelope event = eventCodec.event(EventTypes.TRIP_CANCELLED, trip.getId(),
+                TRIP_CANCELLED_VERSION, trip.getId().toString(), null, payload, now);
+        outbox.enqueue(UUID.randomUUID(), event, eventCodec.encode(event), now);
+
         // Managed entity: the state change is flushed on commit. save() is kept
         // explicit so the returned instance is unambiguously the persisted one.
         return tripRepository.save(trip);

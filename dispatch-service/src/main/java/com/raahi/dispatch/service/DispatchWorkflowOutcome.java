@@ -9,5 +9,7 @@ public enum DispatchWorkflowOutcome {
     /** No candidate could be reserved; DispatchUnavailable was recorded. */
     UNAVAILABLE,
     /** The inbox already held this event id. */
-    DUPLICATE
+    DUPLICATE,
+    /** The trip was cancelled before this command was processed; nothing was reserved. */
+    CANCELLED
 }

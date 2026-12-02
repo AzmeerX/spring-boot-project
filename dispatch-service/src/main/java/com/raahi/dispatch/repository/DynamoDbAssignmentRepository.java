@@ -3,6 +3,7 @@ package com.raahi.dispatch.repository;
 import com.raahi.dispatch.config.DispatchProperties;
 import com.raahi.dispatch.domain.Assignment;
 import com.raahi.dispatch.domain.Driver;
+import com.raahi.dispatch.service.CancellationOutcome;
 import org.springframework.stereotype.Repository;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
@@ -54,6 +55,7 @@ public class DynamoDbAssignmentRepository implements AssignmentRepository {
     private final String driversTable;
     private final String outboxTable;
     private final String inboxTable;
+    private final String cancellationsTable;
 
     public DynamoDbAssignmentRepository(DynamoDbClient client, DispatchProperties properties) {
         this.client = client;
@@ -61,6 +63,7 @@ public class DynamoDbAssignmentRepository implements AssignmentRepository {
         this.driversTable = properties.getDynamoDb().getDriversTable();
         this.outboxTable = properties.getDynamoDb().getOutboxTable();
         this.inboxTable = properties.getDynamoDb().getInboxTable();
+        this.cancellationsTable = properties.getDynamoDb().getCancellationsTable();
     }
 
     @Override
@@ -382,5 +385,110 @@ public class DynamoDbAssignmentRepository implements AssignmentRepository {
 
     private static AttributeValue number(long value) {
         return AttributeValue.builder().n(Long.toString(value)).build();
+    }
+
+    // ------------------------------------------------------------ cancellation
+
+    @Override
+    public boolean isCancelled(UUID tripId) {
+        GetItemResponse response = client.getItem(GetItemRequest.builder()
+                .tableName(cancellationsTable)
+                .key(Collections.singletonMap(TRIP_ID, string(tripId.toString())))
+                .consistentRead(true)
+                .build());
+        return response.hasItem() && !response.item().isEmpty();
+    }
+
+    @Override
+    public TransitionOutcome cancelReservation(Assignment expected,
+                                               Driver expectedDriver,
+                                               Assignment updated,
+                                               Driver updatedDriver,
+                                               String inboxEventId,
+                                               String eventType) {
+        List<TransactWriteItem> items = new ArrayList<>();
+        items.add(TransactWriteItem.builder().update(driverUpdate(expectedDriver, updatedDriver)).build());
+        items.add(TransactWriteItem.builder().update(assignmentUpdate(expected, updated)).build());
+        items.add(MessagingItems.transactionItem(MessagingItems.inboxPut(
+                inboxTable, inboxEventId, eventType, Instant.now().toString())));
+
+        try {
+            client.transactWriteItems(TransactWriteItemsRequest.builder()
+                    .transactItems(items)
+                    .build());
+            // The revision is what makes a concurrent location update and this
+            // release mutually exclusive; the caller must see the new value.
+            updatedDriver.applyRevision(expectedDriver.getRevision() + 1);
+            return TransitionOutcome.APPLIED;
+        } catch (TransactionCanceledException cancelled) {
+            return classifyTransition(cancelled);
+        }
+    }
+
+    @Override
+    public CancellationOutcome recordCancellation(UUID tripId,
+                                                  String inboxEventId,
+                                                  String eventType,
+                                                  String reason,
+                                                  Instant now) {
+        return transactCancellation(tripId, inboxEventId, eventType, reason,
+                "CANCELLED_BEFORE_ASSIGNMENT", now);
+    }
+
+    @Override
+    public CancellationOutcome recordCancellationConflict(UUID tripId,
+                                                          String inboxEventId,
+                                                          String eventType,
+                                                          String reason,
+                                                          String assignmentStatus,
+                                                          Instant now) {
+        return transactCancellation(tripId, inboxEventId, eventType, reason,
+                assignmentStatus == null ? "CONFLICT" : "CONFLICT_" + assignmentStatus, now);
+    }
+
+    /**
+     * Tombstone and inbox in one transaction.
+     *
+     * <p>Both puts are conditional. A duplicate delivery fails the inbox
+     * condition, which cancels the whole transaction — so the second copy can
+     * never rewrite the recorded outcome, and the caller answers "already
+     * recorded" instead of pretending the work happened twice.</p>
+     */
+    private CancellationOutcome transactCancellation(UUID tripId,
+                                                     String inboxEventId,
+                                                     String eventType,
+                                                     String reason,
+                                                     String outcome,
+                                                     Instant now) {
+        Map<String, AttributeValue> tombstone = new HashMap<>();
+        tombstone.put(TRIP_ID, string(tripId.toString()));
+        tombstone.put("outcome", string(outcome));
+        tombstone.put("eventId", string(inboxEventId));
+        tombstone.put("reason", string(reason == null ? "" : reason));
+        tombstone.put("recordedAt", string(now.toString()));
+
+        Put putTombstone = Put.builder()
+                .tableName(cancellationsTable)
+                .item(tombstone)
+                .conditionExpression("attribute_not_exists(" + TRIP_ID + ")")
+                .build();
+
+        List<TransactWriteItem> items = new ArrayList<>();
+        items.add(TransactWriteItem.builder().put(putTombstone).build());
+        items.add(MessagingItems.transactionItem(MessagingItems.inboxPut(
+                inboxTable, inboxEventId, eventType, now.toString())));
+
+        try {
+            client.transactWriteItems(TransactWriteItemsRequest.builder()
+                    .transactItems(items)
+                    .build());
+            return "CANCELLED_BEFORE_ASSIGNMENT".equals(outcome)
+                    ? CancellationOutcome.CANCELLED_BEFORE_ASSIGNMENT
+                    : CancellationOutcome.CONFLICT_IN_PROGRESS;
+        } catch (TransactionCanceledException cancelled) {
+            // Either the tombstone or the inbox row already exists: this is a
+            // duplicate delivery of a cancellation that was already recorded.
+            return CancellationOutcome.ALREADY_RECORDED;
+        }
     }
 }

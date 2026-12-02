@@ -19,6 +19,8 @@ import com.raahi.payment.exception.ConcurrentOperationException;
 import com.raahi.payment.exception.DuplicatePaymentForTripException;
 import com.raahi.payment.exception.GatewayUnavailableException;
 import com.raahi.payment.exception.InvalidPaymentStateException;
+import com.raahi.payment.exception.TripCancelledException;
+import com.raahi.payment.messaging.PaymentTripCancellations;
 import com.raahi.payment.exception.PaymentNotFoundException;
 import com.raahi.payment.exception.RefundExceedsCapturedException;
 import com.raahi.payment.gateway.GatewayOutcome;
@@ -67,6 +69,7 @@ public class PaymentService {
     private final TransactionTemplate tx;
     private final ObjectMapper objectMapper;
     private final ApiErrorWriter errorWriter;
+    private final PaymentTripCancellations cancellations;
     private final Clock clock;
 
     public PaymentService(PaymentRepository payments,
@@ -78,6 +81,7 @@ public class PaymentService {
                           TransactionTemplate tx,
                           ObjectMapper objectMapper,
                           ApiErrorWriter errorWriter,
+                          PaymentTripCancellations cancellations,
                           Clock clock) {
         this.payments = payments;
         this.refunds = refunds;
@@ -88,7 +92,18 @@ public class PaymentService {
         this.tx = tx;
         this.objectMapper = objectMapper;
         this.errorWriter = errorWriter;
+        this.cancellations = cancellations;
         this.clock = clock;
+    }
+
+    /**
+     * The trip state is authoritative for money: a cancelled trip may neither
+     * receive a payment nor move money through one.
+     */
+    private void requireNotCancelled(UUID tripId) {
+        if (cancellations.exists(tripId)) {
+            throw new TripCancelledException(tripId, cancellations.outcomeOf(tripId));
+        }
     }
 
     // ------------------------------------------------------------------ create
@@ -112,6 +127,11 @@ public class PaymentService {
             throw new DuplicatePaymentForTripException(request.getTripId());
         }
 
+        // A cancellation may have been consumed before this request arrived. The
+        // guard is the authority: without this check the payment would be created
+        // and could later be authorized, charging a ride that never happened.
+        requireNotCancelled(request.getTripId());
+
         Payment payment = Payment.create(UUID.randomUUID(),
                 request.getTripId(), request.getRiderId(), request.getDriverId(),
                 request.getAmount(), request.getCurrency(), Instant.now(clock));
@@ -126,6 +146,7 @@ public class PaymentService {
 
     public OperationResult authorize(UUID paymentId, String paymentMethodToken, String idempotencyKey) {
         Payment snapshot = requirePayment(paymentId);
+        requireNotCancelled(snapshot.getTripId());
         if (snapshot.getStatus() != PaymentStatus.CREATED) {
             throw new InvalidPaymentStateException(paymentId, snapshot.getStatus(), PaymentStatus.AUTHORIZED);
         }

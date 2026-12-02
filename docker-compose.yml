@@ -223,6 +223,7 @@ services:
       RAAHI_TRIP_QUEUE: ${RAAHI_TRIP_QUEUE:-raahi-trip-events}
       DISPATCH_OUTBOX_TABLE: ${DISPATCH_OUTBOX_TABLE:-raahi-dispatch-outbox}
       DISPATCH_INBOX_TABLE: ${DISPATCH_INBOX_TABLE:-raahi-dispatch-inbox}
+      DISPATCH_CANCELLATIONS_TABLE: ${DISPATCH_CANCELLATIONS_TABLE:-raahi-dispatch-cancellations}
     depends_on:
       dynamodb:
         condition: service_healthy
@@ -264,6 +265,7 @@ services:
       DISPATCH_ASSIGNMENTS_TABLE: ${DISPATCH_TEST_ASSIGNMENTS_TABLE:-raahi-dispatch-test-assignments}
       DISPATCH_OUTBOX_TABLE: ${DISPATCH_TEST_OUTBOX_TABLE:-raahi-dispatch-test-outbox}
       DISPATCH_INBOX_TABLE: ${DISPATCH_TEST_INBOX_TABLE:-raahi-dispatch-test-inbox}
+      DISPATCH_CANCELLATIONS_TABLE: ${DISPATCH_TEST_CANCELLATIONS_TABLE:-raahi-dispatch-test-cancellations}
     depends_on:
       dynamodb:
         condition: service_healthy

@@ -67,6 +67,7 @@ raahi:
       assignments-table: ${DISPATCH_ASSIGNMENTS_TABLE:raahi-assignments}
       outbox-table: ${DISPATCH_OUTBOX_TABLE:raahi-dispatch-outbox}
       inbox-table: ${DISPATCH_INBOX_TABLE:raahi-dispatch-inbox}
+      cancellations-table: ${DISPATCH_CANCELLATIONS_TABLE:raahi-dispatch-cancellations}
       table-ready-timeout: ${DISPATCH_TABLE_READY_TIMEOUT:60s}
     search:
       default-radius-km: ${DISPATCH_DEFAULT_RADIUS_KM:5}
