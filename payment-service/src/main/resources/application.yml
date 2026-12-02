@@ -91,6 +91,20 @@ raahi:
     # force a decline, so it is only ever set by test configuration.
     failure-injection-enabled: ${PAYMENT_GATEWAY_FAILURE_INJECTION:false}
 
+  internal-auth:
+    # Operator endpoints (/ops/**) are service-to-service; same scheme as dispatch.
+    enabled: ${RAAHI_INTERNAL_AUTH_ENABLED:true}
+    secret: ${RAAHI_INTERNAL_AUTH_SECRET:}
+    max-skew-seconds: ${RAAHI_INTERNAL_AUTH_MAX_SKEW:300}
+    nonce-ttl-seconds: ${RAAHI_INTERNAL_AUTH_NONCE_TTL:600}
+
+  ops:
+    # Bounded automatic reconciliation of open payment conflicts. The first run is
+    # late on purpose so a short-lived test never sees it.
+    reconcile-delay-ms: ${RAAHI_OPS_RECONCILE_DELAY_MS:60000}
+    reconcile-initial-delay-ms: ${RAAHI_OPS_RECONCILE_INITIAL_DELAY_MS:300000}
+    reconcile-batch-size: ${RAAHI_OPS_RECONCILE_BATCH:10}
+
   messaging:
     # Shared event secret; no default, so the service cannot start unable to verify.
     hmac-secret: ${RAAHI_EVENT_HMAC_SECRET:}

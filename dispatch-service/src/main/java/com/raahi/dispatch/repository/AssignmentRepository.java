@@ -91,6 +91,9 @@ public interface AssignmentRepository {
      */
     boolean isCancelled(UUID tripId);
 
+    /** Unresolved cancellation incidents (an ACCEPTED/COMPLETED assignment was hit). */
+    java.util.List<java.util.Map<String, Object>> listIncidents(int limit);
+
     /**
      * Releases an ASSIGNED reservation: driver AVAILABLE, assignment CANCELLED,
      * inbox recorded — one transaction, guarded by the driver revision.

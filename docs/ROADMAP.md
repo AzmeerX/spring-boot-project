@@ -74,7 +74,20 @@ persistence beyond the estimate, no authentication, no events published yet.
 * Verified by `DispatchCancellationIT` (6), `PaymentCancellationIT` (8) and
   `M4_3EndToEndIT` (2 scenarios). See `docs/M4_3_CANCELLATION_RECOVERY.md`.
 
-### Deferred beyond 4.3
+### Milestone 4.4B — operator tooling (implemented)
+
+* `/ops/v1` on Payment and Dispatch, behind the same signed-request filter as
+  `/internal/**`, with `X-Raahi-Actor` and an append-only `ops_audit` trail.
+* Payment conflict view, bounded reconciliation (atomic claim, same provider
+  reference, 3 attempts), and externally confirmed resolutions that can never
+  post a ledger entry.
+* Dispatch incidents for cancellations that must not release an occupant.
+* DLQ inspection and controlled replay: signature verified before republishing,
+  exact bytes preserved, DLQ copy deleted only after the publish succeeded, and
+  repeated messages quarantined instead of looped.
+* Verified by `PaymentOpsIT` (6) and `DispatchIncidentIT` (2).
+
+### Deferred beyond 4.4B
 
 * Reconciliation job for `NO_PAYMENT` guards and operator endpoints for the
   dispatch/payment conflict records.

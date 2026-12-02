@@ -1051,3 +1051,61 @@ every POST on an internal endpoint in a way that looks like a binding bug.
 * `scripts/smoke-test.sh` signs with OpenSSL from the same canonical string.
 * The E2E and smoke callers prove the implementation is not Java-specific: the
   shell path exercises exactly the same bytes.
+
+---
+
+## 17. Operator tooling (M4.4B)
+
+`/ops/v1` turns the durable failure records of M4.3 into something a human can
+act on, without giving that human a way to rewrite history.
+
+### 17.1 Three rules
+
+1. **No financial rewrite.** No endpoint posts, edits or deletes a ledger entry.
+   A captured payment can only be marked `REFUND_REQUIRED`; moving money remains
+   the refund workflow's job, with its own journals and limits.
+2. **Attributable.** Every action writes `ops_audit` in the same transaction as
+   the change it describes, with the actor from `X-Raahi-Actor`.
+3. **Single owner per retry.** A conflict is claimed by one conditional UPDATE,
+   so an operator and the background worker cannot both call the provider.
+
+### 17.2 Reconciliation
+
+`PaymentOpsService.reconcile` is the one code path for both the HTTP endpoint and
+`PaymentReconciliationJob`. The claim:
+
+```sql
+UPDATE payment_trip_cancellations
+   SET reconcile_attempts = reconcile_attempts + 1, last_reconcile_at = ?
+ WHERE trip_id = ? AND resolution IS NULL AND reconcile_attempts < 3
+```
+
+Zero rows = not mine to do. Three attempts is the cap; after that a conflict
+waits for a human rather than being retried forever. The provider call happens
+outside any transaction and always uses the same reference, so a provider that
+already acted replays.
+
+`VOID_UNKNOWN` is deliberately absent from this loop: an unknown provider answer
+is not stored as an outcome, the message stays on the queue and SQS redelivery
+retries it. Treating "unknown" as "failed" would be the one unrecoverable error.
+
+### 17.3 DLQ replay
+
+Replay republishes the **exact bytes** from the DLQ, so event id, correlation id,
+schema version and signature survive by construction. Decoding verifies the HMAC
+first, so a tampered message cannot be pushed back in; it stays in the DLQ and is
+reported. A message id that was already replayed once is quarantined rather than
+cycled. The DLQ copy is deleted only after the publish succeeded, and the queue is
+taken from configuration — an operator cannot name an arbitrary queue.
+
+### 17.4 What is visible where
+
+| Question | Endpoint |
+|---|---|
+| Which payments are stuck? | `GET /ops/v1/payments/conflicts` |
+| Retry this one | `POST /ops/v1/payments/{id}/reconcile` |
+| The provider says otherwise | `POST /ops/v1/payments/{id}/resolution` |
+| Which cancellations hit an occupied driver? | `GET /ops/v1/dispatch/incidents` |
+| What died in the DLQ, and why? | `GET /ops/v1/messaging/dlq` |
+| Push it back | `POST /ops/v1/messaging/dlq/replay` |
+| Who did what? | `GET /ops/v1/audit` |

@@ -80,6 +80,8 @@ abstract class AbstractDispatchIT {
                 properties.getDynamoDb().getInboxTable(), "eventId");
         DynamoDbTestSupport.clearTable(dynamoDbClient,
                 properties.getDynamoDb().getCancellationsTable(), "tripId");
+        DynamoDbTestSupport.clearTable(dynamoDbClient,
+                properties.getDynamoDb().getIncidentsTable(), "tripId");
     }
 
     // ------------------------------------------------------------------ HTTP

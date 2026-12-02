@@ -18,7 +18,9 @@ engineering role. It is being built **incrementally, one service per milestone**
 | M4.1 | Reliable Trip ↔ Dispatch messaging (outbox/inbox, HMAC) | implemented |
 | M4.2 | Automated payment capture on trip completion | implemented |
 | M4.3 | Cancellation and distributed failure recovery | implemented |
-| M4.4 | Hardening (auth, idempotency, observability) | not started |
+| M4.4A | Internal request authentication | implemented |
+| M4.4B | Operator tooling, reconciliation, DLQ replay | implemented |
+| M4.4C | Observability (metrics, structured logs) | not started |
 
 `docs/ROADMAP.md` holds the detail. **Do not build ahead of the current
 milestone** — the value of this repository is that each layer is finished,

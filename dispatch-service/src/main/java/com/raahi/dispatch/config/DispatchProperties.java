@@ -63,6 +63,7 @@ public class DispatchProperties {
         /** Tombstones for cancelled trips, so a late TripRequested cannot dispatch. */
         @NotBlank
         private String cancellationsTable = "raahi-dispatch-cancellations";
+    private String incidentsTable = "raahi-dispatch-incidents";
 
         /** How long to wait for a freshly created table/index to become ACTIVE. */
         @NotNull
@@ -139,6 +140,14 @@ public class DispatchProperties {
         public void setCancellationsTable(String cancellationsTable) {
             this.cancellationsTable = cancellationsTable;
         }
+
+    public String getIncidentsTable() {
+        return incidentsTable;
+    }
+
+    public void setIncidentsTable(String incidentsTable) {
+        this.incidentsTable = incidentsTable;
+    }
 
         public Duration getTableReadyTimeout() {
             return tableReadyTimeout;

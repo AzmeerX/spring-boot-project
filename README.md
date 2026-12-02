@@ -54,6 +54,13 @@ Infrastructure running locally:
   `AssignmentCompleted`, the Trip Service completes the trip and emits
   `TripCompleted`, and the Payment Service captures the authorized payment by
   itself. Exactly one capture and one balanced ledger journal per trip.
+* **Operator tooling (M4.4B)** — `/ops/v1` exposes unresolved payment
+  conflicts, reconciliation with bounded retries, dispatch incidents, the audit
+  trail and controlled DLQ replay. Every action is signed, attributed to
+  `X-Raahi-Actor`, and recorded in `ops_audit`. Captured money can only be
+  referred to the refund workflow — no endpoint can reverse it. See
+  [docs/M4_4B_OPERATOR_TOOLING.md](docs/M4_4B_OPERATOR_TOOLING.md).
+
 > **Internal authentication (M4.4)** — `/internal/**` and `/ops/**` require an
 > HMAC-signed request: `X-Raahi-Timestamp`, `X-Raahi-Nonce` and
 > `X-Raahi-Signature`. Unsigned calls get `401`, a reused nonce or an old

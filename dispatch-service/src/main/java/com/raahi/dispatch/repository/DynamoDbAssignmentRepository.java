@@ -9,6 +9,8 @@ import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.CancellationReason;
 import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
+import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
+import software.amazon.awssdk.services.dynamodb.model.ScanResponse;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.Put;
@@ -56,6 +58,7 @@ public class DynamoDbAssignmentRepository implements AssignmentRepository {
     private final String outboxTable;
     private final String inboxTable;
     private final String cancellationsTable;
+    private final String incidentsTable;
 
     public DynamoDbAssignmentRepository(DynamoDbClient client, DispatchProperties properties) {
         this.client = client;
@@ -64,6 +67,7 @@ public class DynamoDbAssignmentRepository implements AssignmentRepository {
         this.outboxTable = properties.getDynamoDb().getOutboxTable();
         this.inboxTable = properties.getDynamoDb().getInboxTable();
         this.cancellationsTable = properties.getDynamoDb().getCancellationsTable();
+        this.incidentsTable = properties.getDynamoDb().getIncidentsTable();
     }
 
     @Override
@@ -442,8 +446,56 @@ public class DynamoDbAssignmentRepository implements AssignmentRepository {
                                                           String reason,
                                                           String assignmentStatus,
                                                           Instant now) {
-        return transactCancellation(tripId, inboxEventId, eventType, reason,
-                assignmentStatus == null ? "CONFLICT" : "CONFLICT_" + assignmentStatus, now);
+        String outcome = assignmentStatus == null ? "CONFLICT" : "CONFLICT_" + assignmentStatus;
+        CancellationOutcome result = transactCancellation(tripId, inboxEventId, eventType, reason,
+                outcome, now);
+        if (outcome.startsWith("CONFLICT")) {
+            // The driver is occupied or the ride is over: nothing was released, so the
+            // fact is recorded where an operator can find it instead of only in a log.
+            recordIncident(tripId, inboxEventId, outcome, reason, assignmentStatus, now);
+        }
+        return result;
+    }
+
+    /**
+     * Incidents are written after the cancellation transaction on purpose: the
+     * inbox row already guarantees the event is processed exactly once, and a
+     * missing incident row is a missing view, never a missing outcome.
+     */
+    private void recordIncident(UUID tripId, String eventId, String outcome, String reason,
+                                String assignmentStatus, Instant now) {
+        Map<String, AttributeValue> item = new java.util.HashMap<>();
+        item.put(TRIP_ID, string(tripId.toString()));
+        item.put("eventId", string(eventId));
+        item.put("outcome", string(outcome));
+        item.put("assignmentStatus", string(assignmentStatus == null ? "UNKNOWN" : assignmentStatus));
+        if (reason != null) {
+            item.put("reason", string(reason));
+        }
+        item.put("resolved", AttributeValue.builder().bool(false).build());
+        item.put("createdAt", string(now.toString()));
+        client.putItem(PutItemRequest.builder().tableName(incidentsTable).item(item).build());
+    }
+
+    @Override
+    public java.util.List<java.util.Map<String, Object>> listIncidents(int limit) {
+        ScanResponse response = client.scan(ScanRequest.builder()
+                .tableName(incidentsTable)
+                .limit(Math.max(1, limit))
+                .build());
+        java.util.List<java.util.Map<String, Object>> out = new java.util.ArrayList<>();
+        for (Map<String, AttributeValue> item : response.items()) {
+            java.util.Map<String, Object> row = new java.util.LinkedHashMap<>();
+            row.put("tripId", item.containsKey(TRIP_ID) ? item.get(TRIP_ID).s() : null);
+            row.put("eventId", item.containsKey("eventId") ? item.get("eventId").s() : null);
+            row.put("outcome", item.containsKey("outcome") ? item.get("outcome").s() : null);
+            row.put("assignmentStatus", item.containsKey("assignmentStatus")
+                    ? item.get("assignmentStatus").s() : null);
+            row.put("reason", item.containsKey("reason") ? item.get("reason").s() : null);
+            row.put("createdAt", item.containsKey("createdAt") ? item.get("createdAt").s() : null);
+            out.add(row);
+        }
+        return out;
     }
 
     /**

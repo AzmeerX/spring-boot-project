@@ -66,12 +66,14 @@ public class DynamoDbTableInitializer implements ApplicationRunner {
         String outbox = properties.getDynamoDb().getOutboxTable();
         String inbox = properties.getDynamoDb().getInboxTable();
         String cancellations = properties.getDynamoDb().getCancellationsTable();
+        String incidents = properties.getDynamoDb().getIncidentsTable();
 
         createDriversTable(drivers);
         createTripKeyedTable(assignments);
         createEventTable(outbox);
         createEventTable(inbox);
         createTripKeyedTable(cancellations);
+        createTripKeyedTable(incidents);
 
         Duration timeout = properties.getDynamoDb().getTableReadyTimeout();
         awaitReady(drivers, timeout);
@@ -79,9 +81,10 @@ public class DynamoDbTableInitializer implements ApplicationRunner {
         awaitReady(outbox, timeout);
         awaitReady(inbox, timeout);
         awaitReady(cancellations, timeout);
+        awaitReady(incidents, timeout);
 
-        log.info("DynamoDB ready: drivers={} (index {}), assignments={}, outbox={}, inbox={}, cancellations={}",
-                drivers, AVAILABILITY_INDEX, assignments, outbox, inbox, cancellations);
+        log.info("DynamoDB ready: drivers={} (index {}), assignments={}, outbox={}, inbox={}, cancellations={}, incidents={}",
+                drivers, AVAILABILITY_INDEX, assignments, outbox, inbox, cancellations, incidents);
     }
 
     private void createDriversTable(String tableName) {

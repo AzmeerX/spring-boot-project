@@ -224,6 +224,7 @@ services:
       DISPATCH_OUTBOX_TABLE: ${DISPATCH_OUTBOX_TABLE:-raahi-dispatch-outbox}
       DISPATCH_INBOX_TABLE: ${DISPATCH_INBOX_TABLE:-raahi-dispatch-inbox}
       DISPATCH_CANCELLATIONS_TABLE: ${DISPATCH_CANCELLATIONS_TABLE:-raahi-dispatch-cancellations}
+      DISPATCH_INCIDENTS_TABLE: ${DISPATCH_INCIDENTS_TABLE:-raahi-dispatch-incidents}
       RAAHI_INTERNAL_AUTH_SECRET: ${RAAHI_INTERNAL_AUTH_SECRET:-raahi-local-internal-signing-secret-dev}
     depends_on:
       dynamodb:
@@ -267,6 +268,7 @@ services:
       DISPATCH_OUTBOX_TABLE: ${DISPATCH_TEST_OUTBOX_TABLE:-raahi-dispatch-test-outbox}
       DISPATCH_INBOX_TABLE: ${DISPATCH_TEST_INBOX_TABLE:-raahi-dispatch-test-inbox}
       DISPATCH_CANCELLATIONS_TABLE: ${DISPATCH_TEST_CANCELLATIONS_TABLE:-raahi-dispatch-test-cancellations}
+      DISPATCH_INCIDENTS_TABLE: ${DISPATCH_TEST_INCIDENTS_TABLE:-raahi-dispatch-test-incidents}
       RAAHI_INTERNAL_AUTH_SECRET: ${RAAHI_INTERNAL_AUTH_SECRET:-raahi-local-internal-signing-secret-dev}
     depends_on:
       dynamodb:
@@ -301,6 +303,7 @@ services:
       PAYMENT_COMMISSION_RATE: ${PAYMENT_COMMISSION_RATE:-0.15}
       # Test/development hook for the fake gateway; must stay false in any real run.
       PAYMENT_GATEWAY_FAILURE_INJECTION: ${PAYMENT_GATEWAY_FAILURE_INJECTION:-false}
+      RAAHI_INTERNAL_AUTH_SECRET: ${RAAHI_INTERNAL_AUTH_SECRET:-raahi-local-internal-signing-secret-dev}
       # M4.2: consumes TripCompleted and captures the authorized payment.
       RAAHI_SQS_ENDPOINT: http://elasticmq:9324
       RAAHI_EVENT_HMAC_SECRET: ${RAAHI_EVENT_HMAC_SECRET:-raahi-local-dev-event-secret-0123456789}
