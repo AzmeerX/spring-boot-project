@@ -67,6 +67,12 @@ Infrastructure running locally:
   a protected management surface. Prometheus + Grafana run under an optional
   `observability` profile with a provisioned Raahi dashboard. See
   [docs/M4_4C_OBSERVABILITY.md](docs/M4_4C_OBSERVABILITY.md).
+* **Performance and resilience (M4.5)** — eight k6 scenarios measured at 1, 5,
+  10 and 25 virtual users on this machine, one measured bottleneck fixed, and ten
+  controlled failure drills. Synchronous paths reached 600–1200 req/s with p95
+  under 100 ms; the asynchronous pipeline is DynamoDB-bound at ~15–20 events/s.
+  See [docs/M4_5_PERFORMANCE_AND_RESILIENCE.md](docs/M4_5_PERFORMANCE_AND_RESILIENCE.md)
+  and [docs/FINAL_ARCHITECTURE_REVIEW.md](docs/FINAL_ARCHITECTURE_REVIEW.md).
 
 > **Internal authentication (M4.4)** — `/internal/**` and `/ops/**` require an
 > HMAC-signed request: `X-Raahi-Timestamp`, `X-Raahi-Nonce` and
@@ -735,6 +741,41 @@ without touching the application with
 
 Full design notes, metric names, labels and test coverage:
 [docs/M4_4C_OBSERVABILITY.md](docs/M4_4C_OBSERVABILITY.md).
+
+---
+
+## Performance and resilience (Milestone 4.5)
+
+Eight k6 scenarios live in `loadtest/`. Run the matrix against the normal stack:
+
+```bash
+docker compose up -d
+./loadtest/run-benchmarks.sh
+# raw summaries, docker stats and Prometheus snapshots: loadtest/results/
+```
+
+Measured on this host (6 CPUs / 8.7 GiB for Docker; 1–25 VUs, 20 s stages):
+
+| Path | 25 VUs |
+|---|---|
+| Create + read trip | 1040 req/s, p95 68 ms |
+| Payment create + authorize | 819 req/s, p95 62 ms |
+| Cancel trip | 885 req/s, p95 53 ms |
+| Nearby search | 130 req/s, p95 274 ms |
+| Dispatch assignment (drained queue) | 108 req/s, p50 124 ms, p95 365 ms |
+
+The asynchronous pipeline is the binding constraint: the Dispatch consumer does
+per-event DynamoDB work and settles at ~15–20 events/s. Under a 20 000-trip burst
+the outbox reached 76 516 pending rows and the dispatch queue 19 950 messages;
+the measured publisher fix raised outbox drain from ~40 to ~80 events/s. Full
+numbers, caveats and the failure drills are in
+[docs/M4_5_PERFORMANCE_AND_RESILIENCE.md](docs/M4_5_PERFORMANCE_AND_RESILIENCE.md).
+
+Failure drills stop and start real containers:
+
+```bash
+./scripts/failure-drills.sh        # A–J; never deletes data
+```
 
 ---
 

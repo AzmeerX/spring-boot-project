@@ -77,6 +77,8 @@ raahi:
     trip-queue: ${RAAHI_TRIP_QUEUE:raahi-trip-events}
     enabled: ${RAAHI_MESSAGING_ENABLED:true}
     consumer-delay-ms: ${RAAHI_CONSUMER_DELAY_MS:500}
+    # A backlog drains at max-messages x this value per tick (bounded work per tick).
+    consumer-max-batches-per-poll: ${RAAHI_CONSUMER_MAX_BATCHES:10}
     relay-delay-ms: ${RAAHI_OUTBOX_RELAY_DELAY_MS:500}
   dispatch:
     dynamodb:

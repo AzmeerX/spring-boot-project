@@ -1,0 +1,1 @@
+{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"raahi_outbox_pending","instance":"trip-service:8080","job":"trip-service"},"value":[1796724878.023,"41268"]}]}}

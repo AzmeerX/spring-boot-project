@@ -115,6 +115,9 @@ raahi:
     payment-queue: ${RAAHI_PAYMENT_QUEUE:raahi-payment-commands}
     enabled: ${RAAHI_MESSAGING_ENABLED:true}
     publisher-delay-ms: ${RAAHI_OUTBOX_PUBLISHER_DELAY_MS:500}
+    # Bound on how many 20-row pages one scheduled tick drains. A backlog drains
+    # at batch-size x this value per tick instead of one page per tick.
+    publisher-max-batches-per-tick: ${RAAHI_PUBLISHER_MAX_BATCHES:10}
     consumer-delay-ms: ${RAAHI_CONSUMER_DELAY_MS:500}
     # The first scheduled tick is immediate by default; the integration suites set
     # these far out so only their explicit poll()/publish calls run.

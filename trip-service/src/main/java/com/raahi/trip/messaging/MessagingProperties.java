@@ -21,6 +21,7 @@ public class MessagingProperties {
     private boolean enabled = true;
 
     private int publisherBatchSize = 20;
+    private int publisherMaxBatchesPerTick = 10;
     private long publisherDelayMs = 500;
     private long consumerDelayMs = 500;
     private int consumerMaxMessages = 10;
@@ -80,6 +81,14 @@ public class MessagingProperties {
 
     public int getPublisherBatchSize() {
         return publisherBatchSize;
+    }
+
+    public int getPublisherMaxBatchesPerTick() {
+        return publisherMaxBatchesPerTick;
+    }
+
+    public void setPublisherMaxBatchesPerTick(int publisherMaxBatchesPerTick) {
+        this.publisherMaxBatchesPerTick = publisherMaxBatchesPerTick;
     }
 
     public void setPublisherBatchSize(int publisherBatchSize) {

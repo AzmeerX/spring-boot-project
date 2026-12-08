@@ -1207,3 +1207,47 @@ three services over the compose network; Grafana is provisioned from files
 (datasource + dashboard provider + dashboard JSON), so a fresh clone renders the
 dashboard with no account and no internet. The application containers have no
 dependency on either.
+
+
+---
+
+## 19. Performance and resilience (M4.5)
+
+Measured, not asserted. Eight k6 scenarios ran at 1/5/10/25 VUs against the real
+Compose stack; raw evidence is in `loadtest/results/`.
+
+### 19.1 Where the time goes
+
+Synchronous CRUD (trip create/read, payment create/authorize, cancel) scales to
+600–1200 req/s at 25 local VUs with p95 below 100 ms. Dispatch assignment and
+driver registration are DynamoDB-write-bound: p50 grows from ~20 ms to ~140–370 ms
+as concurrency rises, and one 25-VU stage produced an 11 s p99 while a 20k-message
+queue backlog existed.
+
+The asynchronous pipeline is the binding constraint. Each dispatch command costs
+an inbox read, a nearby search and a conditional transaction, settling at ~15–20
+events/s. A trip-creation burst therefore accumulates outbox rows and queue
+messages; the queue is the designed buffer, but its drain rate sets recovery time.
+
+### 19.2 The one change the measurements justified
+
+`OutboxPublisher` previously claimed one 20-row page per 500 ms tick. It now
+drains up to `publisher-max-batches-per-tick` pages, stopping on a short page.
+Publish throughput roughly doubled (40 → 80 events/s, limited by sequential SQS
+sends). Per-event logs moved to DEBUG with one batch summary at INFO, so a 76k-row
+backlog does not multiply log volume. `DispatchEventConsumer` also gained a
+bounded multi-page poll, but measurement showed the consumer is limited by
+DynamoDB work per event, not by polling; that change is recorded as unjustified.
+
+### 19.3 Failure behaviour
+
+Service restarts recover in 9–47 s including JVM start. ElasticMQ and PostgreSQL
+outages leave the HTTP API alive (liveness) while readiness fails; outbox rows
+accumulate and drain once dependencies return, with no restart loop. DynamoDB
+restart reconnects within 9 s. Ledger triggers and unique constraints make a
+duplicate financial effect impossible even under redelivery.
+
+### 19.4 Not claimed
+
+No availability target, no production throughput, no multi-instance replay
+protection, and no explanation yet for two isolated ~120 s request outliers.

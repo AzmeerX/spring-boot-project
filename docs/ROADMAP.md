@@ -123,6 +123,25 @@ persistence beyond the estimate, no authentication, no events published yet.
   correlation through TripRequested/DriverAssigned/TripCompleted/TripCancelled)
   and the full regression suite. See `docs/M4_4C_OBSERVABILITY.md`.
 
+### Milestone 4.5 — performance, resilience and readiness (implemented)
+
+* Eight k6 scenarios (trips, nearby, drivers, dispatch, payments, capture,
+  full lifecycle, cancellation) at 1/5/10/25 virtual users, with raw summaries,
+  docker stats, DB session counts and Prometheus snapshots.
+* Measured baseline: synchronous paths 600–1200 req/s at 25 VUs with p95 under
+  100 ms; asynchronous pipeline 15–20 events/s, DynamoDB-bound.
+* One measurement-driven optimization: the outbox publisher drains up to ten
+  pages per tick instead of one, roughly doubling publish throughput (~40 to
+  ~80 events/s) and keeping per-event logs out of the hot path. The consumer
+  polling loop showed no gain and is documented as such.
+* Financial invariants checked in PostgreSQL: no duplicate capture journals, no
+  unbalanced journals, no refund above capture, ledger updates rejected.
+* Ten controlled failure drills (service/broker/DB restarts, queued work,
+  backlog drain, monitoring restart) with measured recovery.
+* Security review and final architecture review, including the per-instance
+  replay-cache limitation. See `docs/M4_5_PERFORMANCE_AND_RESILIENCE.md` and
+  `docs/FINAL_ARCHITECTURE_REVIEW.md`.
+
 
 ---
 

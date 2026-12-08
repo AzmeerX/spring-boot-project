@@ -270,3 +270,24 @@ signature:
 | `raahi-dispatch-commands` | Trip | Dispatch | `raahi-dispatch-commands-dlq` (maxReceiveCount 5) |
 | `raahi-trip-events` | Dispatch | Trip | `raahi-trip-events-dlq` (maxReceiveCount 5) |
 | `raahi-payment-commands` | Trip (`TripCompleted`) | Payment | `raahi-payment-commands-dlq` (maxReceiveCount 5) |
+
+## 8. Delivery tuning (M4.5)
+
+The wire format is unchanged; only how often rows are drained changed.
+
+| Setting | Default | Where | Effect |
+|---|---|---|---|
+| `raahi.messaging.publisher-batch-size` | 20 | Trip | Rows claimed per page |
+| `raahi.messaging.publisher-max-batches-per-tick` | 10 | Trip | Pages drained per scheduled tick; 40 → ~80 events/s measured |
+| `raahi.messaging.consumer-max-batches-per-poll` | 10 | Dispatch | Bounded pages per poll; no measurable throughput gain because DynamoDB work dominates |
+| `raahi.messaging.consumer-max-messages` | 10 | all | SQS receive page size |
+
+Semantics that did not change:
+- One outbox row commits with its business change and stays `PENDING` until every
+  destination accepted the message.
+- A crash between send and `markPublished` re-sends the same event id; the inbox
+  turns the duplicate into a no-op.
+- A consumer deletes a message only after its transaction commits. A failure
+  leaves it on the queue; after `maxReceiveCount` it moves to the DLQ.
+- `TripCancelled` still fans out to both the dispatch and payment queues with one
+  event id, and each consumer deduplicates in its own inbox.

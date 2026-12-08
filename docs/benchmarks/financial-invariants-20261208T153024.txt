@@ -1,0 +1,12 @@
+Raahi financial invariant checks — 2026-12-08T10:30:24Z
+
+capture journals per trip > 1: 0
+unbalanced journals: 0
+journals whose entries do not net to zero: 0
+payments refunded > captured: 0
+payments captured > amount: 0
+duplicate capture journals for one payment: 0
+
+immutable ledger (expected: trigger rejects):
+ERROR:  ledger history is append-only: UPDATE on ledger_entries is not allowed
+CONTEXT:  PL/pgSQL function payment.forbid_ledger_mutation() line 3 at RAISE
