@@ -117,8 +117,12 @@ pipeline fell behind:
 `publisher-batch-size` (20) per tick, stopping early on a short page. Per-event
 log lines moved to DEBUG; one INFO line per batch (`outbox_batch_published
 count=N batches=M`) keeps throughput visible without one log line per event.
-`DispatchEventConsumer` gained a bounded multi-page poll loop
-(`consumer-max-batches-per-poll`), first receive waiting 10 s, later pages 1 s.
+
+A bounded multi-page poll was also trialled in `DispatchEventConsumer`. It was
+**removed before release**: the measured rate was 15 events/s versus 20 events/s
+with one page per tick, because each event costs an inbox read, a nearby search
+and a DynamoDB transaction. More polling cannot fix a per-event cost, and the
+code complexity had no measured benefit. The single-page consumer is what ships.
 
 ### 4.3 Before/after
 
@@ -127,14 +131,45 @@ count=N batches=M`) keeps throughput visible without one log line per event.
 | Outbox publish rate | ~40 events/s | ~80 events/s (200 rows / 2.5 s; bounded by sequential SQS sends) |
 | 01-trips 25 VU, 20 s | 1040 req/s, p50 17 ms | 602 req/s, p50 34 ms, p95 90 ms (larger dataset; see caveat) |
 | 04-dispatch 25 VU, drained queue | 9.2 req/s, p50 1377 ms, p95 8433 ms | 107.8 req/s, p50 124 ms, p95 365 ms |
-| Dispatch consumer with larger poll loop | ~20 events/s | ~15 events/s (no gain) |
+| Dispatch consumer with larger poll loop | ~20 events/s | ~15 events/s (no gain, reverted) |
 
-Honest read: the publisher change is a real improvement. The consumer loop is
-**not** justified by measurement and should be either reverted or kept only for
-duplicate-heavy bursts; the limiting factor is DynamoDB work per event, not the
+Honest read: the publisher change is a real improvement. The consumer drain loop
+was removed after measurement — it made throughput slightly worse and is not
+needed for correctness. The limiting factor is DynamoDB work per event, not the
 SQS receive cycle. The drop in trip HTTP throughput is explained by dataset
 growth and a single 2-minute outlier in both runs; it is not attributed to the
 publisher change, which is off the synchronous path.
+
+### 4.4 The 121-second outlier: resolved as a client/network stall
+
+Three 25-VU stages showed a single request at ~121 s (121.4 s) in k6's
+`http_req_duration`/`http_req_waiting`. It was reproduced deliberately: a fresh
+25-VU trip run produced `max=2m1s` again while the **server-side**
+`http_server_requests_seconds_max` for `POST /api/v1/trips` in that same process
+was **0.383 s**.
+
+Evidence collected:
+
+- k6: `http_req_waiting` max 121 402 ms; `http_req_blocked` max 18–41 ms in the
+  trips runs and 121 300 ms in the dispatch run (waiting for a pooled connection
+  while one was stalled); `http_req_connecting` max 7–18 ms.
+- Server: per-URI max 12 s (dispatch), 5 s (trip 500 during the DB drill), 4.7 s
+  (trip 201); no request near 121 s. The request never reached the controller.
+- Hikari: `acquire_seconds_max` 0.50 s, `connections_pending` 0, 11 timeouts in
+  total (the PostgreSQL outage drill), not during the trips stages.
+- JVM: `jvm_gc_pause_seconds_max` 0.097 s; no stop-the-world pause.
+- Kernel: `ListenOverflows=0`, `ListenDrops=0`, `TCPBacklogDrop=0`.
+- No 5xx and `http_req_failed=0` in the affected stages; containers did not
+  restart, and Prometheus scrapes continued.
+
+Conclusion: application latency is excluded. The stall is a **keep-alive
+connection artifact** in the local Docker socket path at 25 VUs. Proof: the same
+25-VU dispatch stage with `--no-connection-reuse` produced no stall — p95 312 ms,
+p99 2.04 s, 107.5 req/s, `blocked` max 9 ms — while with reuse it repeatedly
+showed a 121 s request that the server never dispatched. The runner therefore
+passes `--no-connection-reuse`; the original measurements above were taken with
+reuse and their p99 values include this artifact. It is not an application
+defect and is not counted as an SLO miss.
 
 ---
 
@@ -201,7 +236,8 @@ Tested but imperfect:
 - Dispatch consumer throughput (~15–20 events/s) is the pipeline ceiling; under
   sustained trip creation the queue grows, by design, but drains slowly.
 - Queue-depth reporting in drills lags 15 s because it is a scheduled probe.
-- One unexplained ~120 s HTTP outlier appeared in two k6 stages.
+- One unexplained ~120 s HTTP outlier appeared in two k6 stages; investigated in
+  §4.4 and classified as a client/network stall, not application latency.
 
 Unsupported:
 - Multi-instance replay protection (see security review).

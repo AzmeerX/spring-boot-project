@@ -279,7 +279,6 @@ The wire format is unchanged; only how often rows are drained changed.
 |---|---|---|---|
 | `raahi.messaging.publisher-batch-size` | 20 | Trip | Rows claimed per page |
 | `raahi.messaging.publisher-max-batches-per-tick` | 10 | Trip | Pages drained per scheduled tick; 40 → ~80 events/s measured |
-| `raahi.messaging.consumer-max-batches-per-poll` | 10 | Dispatch | Bounded pages per poll; no measurable throughput gain because DynamoDB work dominates |
 | `raahi.messaging.consumer-max-messages` | 10 | all | SQS receive page size |
 
 Semantics that did not change:

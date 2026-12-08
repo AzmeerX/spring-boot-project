@@ -14,7 +14,6 @@ public class MessagingProperties {
     private boolean enabled = true;
 
     private int consumerMaxMessages = 10;
-    private int consumerMaxBatchesPerPoll = 10;
     private int visibilitySeconds = 30;
     private long consumerDelayMs = 500;
     private long relayDelayMs = 500;
@@ -63,10 +62,6 @@ public class MessagingProperties {
 
     public int getConsumerMaxMessages() {
         return consumerMaxMessages;
-    }
-
-    public int getConsumerMaxBatchesPerPoll() {
-        return consumerMaxBatchesPerPoll;
     }
 
     public void setConsumerMaxMessages(int consumerMaxMessages) {

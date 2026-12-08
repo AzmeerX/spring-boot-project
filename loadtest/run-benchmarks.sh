@@ -35,6 +35,7 @@ for scenario in $SCENARIOS; do
       -e INTERNAL_SECRET="raahi-local-internal-signing-secret-dev" \
       "$K6_IMAGE" run "/scripts/${scenario}.js" \
       --vus "$vus" --duration "$DURATION" \
+      --no-connection-reuse \
       --summary-trend-stats "avg,min,med,max,p(90),p(95),p(99)" \
       --summary-export "/scripts/results/${label}.json" \
       > "$RESULTS/${label}.log" 2>&1 || echo "k6 exited non-zero for $label (see log)"

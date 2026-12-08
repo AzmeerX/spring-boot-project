@@ -10,7 +10,12 @@ docker compose --profile observability up -d prometheus grafana
 ```
 
 Each stage is a constant number of virtual users for 20 seconds (override with
-`DURATION=`). Results land in `loadtest/results/`:
+`DURATION=`). The runner passes `--no-connection-reuse`: with reused keep-alive
+sockets, a small number of 25-VU requests stalled for ~121 s in the local
+Docker socket path while the server never saw them (server-side max stayed under
+7 s). Disabling reuse removes the artifact and makes percentiles reproducible;
+the trade-off is one TCP handshake per request, which is visible in
+`http_req_connecting` but does not change throughput materially. Results land in `loadtest/results/`:
 
 - `<scenario>-vu<N>.json` — raw k6 summary (percentiles, rates, counts)
 - `<scenario>-vu<N>.log` — k6 console output

@@ -1235,9 +1235,9 @@ messages; the queue is the designed buffer, but its drain rate sets recovery tim
 drains up to `publisher-max-batches-per-tick` pages, stopping on a short page.
 Publish throughput roughly doubled (40 → 80 events/s, limited by sequential SQS
 sends). Per-event logs moved to DEBUG with one batch summary at INFO, so a 76k-row
-backlog does not multiply log volume. `DispatchEventConsumer` also gained a
-bounded multi-page poll, but measurement showed the consumer is limited by
-DynamoDB work per event, not by polling; that change is recorded as unjustified.
+backlog does not multiply log volume. A bounded multi-page poll was trialled in
+`DispatchEventConsumer` and removed: 15 events/s versus 20 events/s, because the
+consumer is limited by DynamoDB work per event, not by polling.
 
 ### 19.3 Failure behaviour
 

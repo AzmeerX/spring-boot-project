@@ -132,8 +132,8 @@ persistence beyond the estimate, no authentication, no events published yet.
   100 ms; asynchronous pipeline 15–20 events/s, DynamoDB-bound.
 * One measurement-driven optimization: the outbox publisher drains up to ten
   pages per tick instead of one, roughly doubling publish throughput (~40 to
-  ~80 events/s) and keeping per-event logs out of the hot path. The consumer
-  polling loop showed no gain and is documented as such.
+  ~80 events/s) and keeping per-event logs out of the hot path. A multi-page
+  consumer poll was measured at 15 events/s versus 20 events/s and removed.
 * Financial invariants checked in PostgreSQL: no duplicate capture journals, no
   unbalanced journals, no refund above capture, ledger updates rejected.
 * Ten controlled failure drills (service/broker/DB restarts, queued work,
