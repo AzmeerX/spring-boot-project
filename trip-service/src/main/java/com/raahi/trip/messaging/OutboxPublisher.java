@@ -86,6 +86,7 @@ public class OutboxPublisher {
                 store.markFailed(event.getId(), e.getMessage(), attempts,
                         Instant.now(clock).plusMillis(backoff));
                 metrics.retry();
+                metrics.publishFailed();
                 log.warn("outbox_send_failed eventId={} attempts={} retryInMs={} error={}",
                         event.getEventId(), attempts, backoff, e.getMessage());
             }

@@ -62,6 +62,9 @@ class TripServiceTest {
     @Mock
     private OutboxStore outbox;
 
+    @Mock
+    private com.raahi.trip.metrics.TripMetrics metrics;
+
     private TripService tripService;
 
     @BeforeEach
@@ -71,7 +74,7 @@ class TripServiceTest {
         messaging.setHmacSecret("raahi-test-secret-0123456789abcdef");
         ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
         tripService = new TripService(tripRepository, fareCalculator, idempotencyGuard,
-                outbox, new EventCodec(mapper, messaging), mapper, clock);
+                outbox, new EventCodec(mapper, messaging), mapper, clock, metrics);
     }
 
     private Trip requestedTrip() {

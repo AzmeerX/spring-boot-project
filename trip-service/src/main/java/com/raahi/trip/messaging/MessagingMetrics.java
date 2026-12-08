@@ -14,6 +14,7 @@ public class MessagingMetrics {
 
     private final Counter outboxPublished;
     private final Counter outboxRetries;
+    private final Counter outboxPublishFailures;
     private final Counter consumed;
     private final Counter duplicates;
     private final Counter invalid;
@@ -24,6 +25,8 @@ public class MessagingMetrics {
                 .description("Outbox events sent to the broker").register(registry);
         this.outboxRetries = Counter.builder("raahi.outbox.retries")
                 .description("Outbox send attempts that failed and were re-scheduled").register(registry);
+        this.outboxPublishFailures = Counter.builder("raahi.outbox.publish.failures")
+                .description("Outbox send attempts that failed").register(registry);
         this.consumed = Counter.builder("raahi.messaging.consumed")
                 .description("Events applied by this consumer").register(registry);
         this.duplicates = Counter.builder("raahi.messaging.duplicates")
@@ -42,6 +45,10 @@ public class MessagingMetrics {
 
     public void retry() {
         outboxRetries.increment();
+    }
+
+    public void publishFailed() {
+        outboxPublishFailures.increment();
     }
 
     public void consumed() {

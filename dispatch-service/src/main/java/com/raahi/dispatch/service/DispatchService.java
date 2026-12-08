@@ -12,6 +12,8 @@ import com.raahi.dispatch.domain.GeoPoint;
 import com.raahi.dispatch.messaging.EventCodec;
 import com.raahi.dispatch.messaging.EventEnvelope;
 import com.raahi.dispatch.messaging.EventTypes;
+import com.raahi.dispatch.logging.CorrelationContext;
+import com.raahi.dispatch.metrics.DispatchMetrics;
 import com.raahi.dispatch.repository.OutboxMessage;
 import com.raahi.dispatch.domain.exception.AssignmentConflictException;
 import com.raahi.dispatch.domain.exception.AssignmentNotFoundException;
@@ -69,19 +71,22 @@ public class DispatchService {
     private final EventCodec eventCodec;
     private final ObjectMapper objectMapper;
     private final Clock clock;
+    private final DispatchMetrics metrics;
 
     public DispatchService(AssignmentRepository assignments,
                            DriverRepository drivers,
                            NearbyDriverService nearby,
                            EventCodec eventCodec,
                            ObjectMapper objectMapper,
-                           Clock clock) {
+                           Clock clock,
+                           DispatchMetrics metrics) {
         this.assignments = assignments;
         this.drivers = drivers;
         this.nearby = nearby;
         this.eventCodec = eventCodec;
         this.objectMapper = objectMapper;
         this.clock = clock;
+        this.metrics = metrics;
     }
 
     /**
@@ -114,6 +119,7 @@ public class DispatchService {
                                 "Assignment for trip " + tripId + " vanished after a successful reservation"));
                 Driver driver = drivers.findById(stored.getDriverId())
                         .orElseThrow(() -> new DriverNotFoundException(stored.getDriverId()));
+                metrics.assigned();
                 return DispatchResult.assigned(stored, driver, distance(stored, driver));
             }
             if (outcome == ReservationOutcome.TRIP_ALREADY_ASSIGNED) {
@@ -121,6 +127,7 @@ public class DispatchService {
                 return replayOrConflict(requireAssignment(tripId), fingerprint);
             }
             // DRIVER_TAKEN / TRANSACTION_CONFLICT: this candidate is gone, try the next.
+            metrics.reservationConflict();
         }
 
         // The candidate list was computed before the winners ran, so "no driver
@@ -132,6 +139,7 @@ public class DispatchService {
             return replayOrConflict(concurrent.get(), fingerprint);
         }
 
+        metrics.noDriver();
         throw new NoDriverAvailableException(radiusKm, considered);
     }
 
@@ -188,6 +196,7 @@ public class DispatchService {
 
             ReservationOutcome outcome = assignments.tryReserve(assignment, driver, eventId, outbox);
             if (outcome == ReservationOutcome.RESERVED) {
+                metrics.assigned();
                 return DispatchWorkflowOutcome.ASSIGNED;
             }
             if (outcome == ReservationOutcome.DUPLICATE_EVENT) {
@@ -197,11 +206,15 @@ public class DispatchService {
                 assignments.recordInbox(eventId, EventTypes.TRIP_REQUESTED);
                 return DispatchWorkflowOutcome.REPLAYED;
             }
+            metrics.reservationConflict();
         }
 
         OutboxMessage unavailable = dispatchUnavailableMessage(
                 tripId, radiusKm, considered, correlationId, eventId, Instant.now(clock));
         boolean recorded = assignments.recordUnavailable(eventId, EventTypes.TRIP_REQUESTED, unavailable);
+        if (recorded) {
+            metrics.noDriver();
+        }
         return recorded ? DispatchWorkflowOutcome.UNAVAILABLE : DispatchWorkflowOutcome.DUPLICATE;
     }
 
@@ -289,7 +302,8 @@ public class DispatchService {
                 assignment.getTripId(), eventCodec.encode(envelope), now);
     }
 
-    private OutboxMessage assignmentAcceptedMessage(Assignment assignment, Instant now) {
+    private OutboxMessage assignmentAcceptedMessage(Assignment assignment, Instant now,
+                                                    String correlationId) {
         ObjectNode payload = objectMapper.createObjectNode();
         payload.put("tripId", assignment.getTripId().toString());
         payload.put("driverId", assignment.getDriverId().toString());
@@ -298,12 +312,13 @@ public class DispatchService {
         payload.put("acceptedAt", assignment.getAcceptedAt().toString());
 
         EventEnvelope envelope = eventCodec.event(EventTypes.ASSIGNMENT_ACCEPTED,
-                assignment.getTripId(), 3, assignment.getTripId().toString(), null, payload, now);
+                assignment.getTripId(), 3, correlationId, null, payload, now);
         return new OutboxMessage(UUID.fromString(envelope.getEventId()), envelope.getEventType(),
                 assignment.getTripId(), eventCodec.encode(envelope), now);
     }
 
-    private OutboxMessage assignmentCompletedMessage(Assignment assignment, Instant now) {
+    private OutboxMessage assignmentCompletedMessage(Assignment assignment, Instant now,
+                                                     String correlationId) {
         ObjectNode payload = objectMapper.createObjectNode();
         payload.put("tripId", assignment.getTripId().toString());
         payload.put("driverId", assignment.getDriverId().toString());
@@ -313,7 +328,7 @@ public class DispatchService {
         payload.put("completedAt", assignment.getCompletedAt().toString());
 
         EventEnvelope envelope = eventCodec.event(EventTypes.ASSIGNMENT_COMPLETED,
-                assignment.getTripId(), 4, assignment.getTripId().toString(), null, payload, now);
+                assignment.getTripId(), 4, correlationId, null, payload, now);
         return new OutboxMessage(UUID.fromString(envelope.getEventId()), envelope.getEventType(),
                 assignment.getTripId(), eventCodec.encode(envelope), now);
     }
@@ -376,26 +391,48 @@ public class DispatchService {
 
     /** Driver RESERVED -> ON_TRIP, assignment ASSIGNED -> ACCEPTED. */
     public DispatchResult accept(UUID tripId) {
+        return accept(tripId, CorrelationContext.currentCorrelationIdOrGenerate());
+    }
+
+    /** Accept with the caller's correlation id carried into AssignmentAccepted. */
+    public DispatchResult accept(UUID tripId, String correlationId) {
         return transitionTo(tripId, AssignmentStatus.ACCEPTED, "accepted",
                 (now, assignment) -> assignment.accept(now),
                 (now, driver) -> driver.acceptTrip(now),
-                (now, assignment) -> assignmentAcceptedMessage(assignment, now));
+                (now, assignment, cause) -> assignmentAcceptedMessage(assignment, now, cause),
+                correlationId);
     }
 
     /** Driver RESERVED -> AVAILABLE (released), assignment ASSIGNED -> CANCELLED. */
     public DispatchResult cancel(UUID tripId) {
+        return cancel(tripId, CorrelationContext.currentCorrelationIdOrGenerate());
+    }
+
+    public DispatchResult cancel(UUID tripId, String correlationId) {
         return transitionTo(tripId, AssignmentStatus.CANCELLED, "cancelled",
                 (now, assignment) -> assignment.cancel(now),
                 (now, driver) -> driver.release(tripId, now),
-                (now, assignment) -> null);
+                (now, assignment, cause) -> null,
+                correlationId);
     }
 
     /** Driver ON_TRIP -> AVAILABLE, assignment ACCEPTED -> COMPLETED. */
     public DispatchResult complete(UUID tripId) {
+        return complete(tripId, CorrelationContext.currentCorrelationIdOrGenerate());
+    }
+
+    /** Complete with the caller's correlation id carried into AssignmentCompleted. */
+    public DispatchResult complete(UUID tripId, String correlationId) {
         return transitionTo(tripId, AssignmentStatus.COMPLETED, "completed",
                 (now, assignment) -> assignment.complete(now),
                 (now, driver) -> driver.release(tripId, now),
-                (now, assignment) -> assignmentCompletedMessage(assignment, now));
+                (now, assignment, cause) -> assignmentCompletedMessage(assignment, now, cause),
+                correlationId);
+    }
+
+    /** Builds the event for one transition attempt. */
+    private interface EventFactory {
+        OutboxMessage create(Instant now, Assignment assignment, String correlationId);
     }
 
     /**
@@ -413,7 +450,8 @@ public class DispatchService {
                                         String action,
                                         BiConsumer<Instant, Assignment> assignmentStep,
                                         BiConsumer<Instant, Driver> driverStep,
-                                        BiFunction<Instant, Assignment, OutboxMessage> eventFactory) {
+                                        EventFactory eventFactory,
+                                        String correlationId) {
         for (int attempt = 0; attempt < TRANSITION_ATTEMPTS; attempt++) {
             Assignment assignment = requireAssignment(tripId);
 
@@ -448,7 +486,7 @@ public class DispatchService {
             // The event describes the state this transaction is about to persist,
             // and is written inside that same transaction: the lifecycle change and
             // its event cannot diverge.
-            OutboxMessage event = eventFactory.apply(now, updatedAssignment);
+            OutboxMessage event = eventFactory.create(now, updatedAssignment, correlationId);
 
             TransitionOutcome outcome = assignments.applyTransition(
                     assignment, driver, updatedAssignment, updatedDriver, event);

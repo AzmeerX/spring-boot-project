@@ -68,13 +68,17 @@ class DispatchServiceTest {
     @Mock
     private com.raahi.dispatch.messaging.EventCodec eventCodec;
 
+    @Mock
+    private com.raahi.dispatch.metrics.DispatchMetrics metrics;
+
     private DispatchService dispatchService;
     private String fingerprint;
 
     @BeforeEach
     void setUp() {
         dispatchService = new DispatchService(assignments, drivers, nearby, eventCodec,
-                new com.fasterxml.jackson.databind.ObjectMapper(), Clock.fixed(NOW, ZoneOffset.UTC));
+                new com.fasterxml.jackson.databind.ObjectMapper(), Clock.fixed(NOW, ZoneOffset.UTC),
+                metrics);
         fingerprint = RequestFingerprint.of(TRIP_ID, PICKUP, RADIUS);
         // Not every test reaches the radius validation (the lifecycle ones do not),
         // so this stub is lenient and returns whatever radius the caller asked for.

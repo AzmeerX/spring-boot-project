@@ -64,12 +64,24 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        # Only what is needed. health/info are open; metrics and prometheus are
+        # behind the management token (see ManagementAccessFilter). No env,
+        # beans, threaddump or shutdown endpoint is ever exposed.
+        include: health,info,metrics,prometheus
   endpoint:
     health:
       show-details: never
       probes:
         enabled: true
+      group:
+        # Liveness asks "is this process able to keep running?" — nothing about
+        # the database or the broker, so a dependency outage never restarts a
+        # perfectly healthy JVM.
+        liveness:
+          include: livenessState
+        # Readiness asks "can this instance serve traffic and process events?".
+        readiness:
+          include: readinessState,db,messaging
   info:
     env:
       enabled: true
@@ -83,6 +95,15 @@ info:
 # Fare model. Tune per market without touching code:
 #   amount = max(minimum-fare, base-fare + per-kilometer*km + per-minute*min)
 raahi:
+  management:
+    # Guards /actuator/metrics and /actuator/prometheus. Prometheus sends this
+    # value as a bearer token; it is a local-development default, overridable
+    # through the environment in any real deployment.
+    token: ${RAAHI_MANAGEMENT_TOKEN:raahi-local-management-token}
+  observability:
+    # Async probe, not a scrape-time call: see QueueDepthMetrics.
+    queue-depth-refresh-ms: ${RAAHI_QUEUE_DEPTH_REFRESH_MS:15000}
+    queue-depth-initial-delay-ms: ${RAAHI_QUEUE_DEPTH_INITIAL_DELAY_MS:5000}
   messaging:
     # Shared event secret. No default: the service refuses to start without it,
     # so a deployment cannot silently sign events with an empty key.

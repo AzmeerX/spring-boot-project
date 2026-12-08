@@ -4,6 +4,8 @@ import com.raahi.trip.service.TripService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.raahi.trip.domain.Trip;
+import com.raahi.trip.logging.LogContext;
+import com.raahi.trip.metrics.TripMetrics;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -35,15 +37,18 @@ public class TripEventHandler {
     private final EventCodec codec;
     private final ObjectMapper objectMapper;
     private final Clock clock;
+    private final TripMetrics metrics;
 
     public TripEventHandler(TripService trips, InboxStore inbox, OutboxStore outbox,
-                            EventCodec codec, ObjectMapper objectMapper, Clock clock) {
+                            EventCodec codec, ObjectMapper objectMapper, Clock clock,
+                            TripMetrics metrics) {
         this.trips = trips;
         this.inbox = inbox;
         this.outbox = outbox;
         this.codec = codec;
         this.objectMapper = objectMapper;
         this.clock = clock;
+        this.metrics = metrics;
     }
 
     @Transactional
@@ -54,6 +59,7 @@ public class TripEventHandler {
         boolean fresh = inbox.claim(envelope.getEventId(), envelope.getEventType(),
                 aggregateId, envelope.getAggregateVersion(), now);
         if (!fresh) {
+            LogContext.outcome("DUPLICATE");
             log.info("event_duplicate eventId={} type={} correlationId={}",
                     envelope.getEventId(), envelope.getEventType(), envelope.getCorrelationId());
             return Outcome.DUPLICATE;
@@ -62,15 +68,22 @@ public class TripEventHandler {
         switch (envelope.getEventType()) {
             case EventTypes.DRIVER_ASSIGNED:
                 applyDriverAssigned(envelope, aggregateId, now);
+                metrics.dispatchAssigned();
+                LogContext.outcome("APPLIED");
                 return Outcome.APPLIED;
             case EventTypes.DISPATCH_UNAVAILABLE:
                 applyDispatchUnavailable(envelope, aggregateId, now);
+                metrics.dispatchUnavailable();
+                LogContext.outcome("APPLIED");
                 return Outcome.APPLIED;
             case EventTypes.ASSIGNMENT_ACCEPTED:
                 applyAssignmentAccepted(envelope, aggregateId, now);
+                LogContext.outcome("APPLIED");
                 return Outcome.APPLIED;
             case EventTypes.ASSIGNMENT_COMPLETED:
                 applyAssignmentCompleted(envelope, aggregateId, now);
+                metrics.completed();
+                LogContext.outcome("APPLIED");
                 return Outcome.APPLIED;
             default:
                 throw new InvalidEventException("Unknown eventType " + envelope.getEventType());
@@ -78,6 +91,7 @@ public class TripEventHandler {
     }
 
     private void applyDriverAssigned(EventEnvelope envelope, UUID tripId, Instant now) {
+        LogContext.outcome("APPLIED");
         UUID driverId = uuid(envelope, "driverId");
         Instant assignedAt = envelope.getPayload().hasNonNull("assignedAt")
                 ? Instant.parse(envelope.getPayload().get("assignedAt").asText())
@@ -88,6 +102,7 @@ public class TripEventHandler {
     }
 
     private void applyDispatchUnavailable(EventEnvelope envelope, UUID tripId, Instant now) {
+        LogContext.outcome("APPLIED");
         String reason = envelope.getPayload().path("reason").asText("UNKNOWN");
         boolean changed = trips.applyDispatchUnavailable(tripId, reason, now);
         log.info("trip_dispatch_unavailable tripId={} reason={} changed={} eventId={} correlationId={}",
@@ -95,6 +110,7 @@ public class TripEventHandler {
     }
 
     private void applyAssignmentAccepted(EventEnvelope envelope, UUID tripId, Instant now) {
+        LogContext.outcome("APPLIED");
         Instant acceptedAt = instant(envelope, "acceptedAt", now);
         trips.applyAssignmentAccepted(tripId, acceptedAt);
         log.info("trip_started tripId={} eventId={} correlationId={}",
@@ -102,6 +118,7 @@ public class TripEventHandler {
     }
 
     private void applyAssignmentCompleted(EventEnvelope envelope, UUID tripId, Instant now) {
+        LogContext.outcome("APPLIED");
         Instant completedAt = instant(envelope, "completedAt", now);
         Trip trip = trips.applyAssignmentCompleted(tripId, completedAt);
         enqueueTripCompleted(trip, envelope, now);

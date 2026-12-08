@@ -93,6 +93,36 @@ persistence beyond the estimate, no authentication, no events published yet.
   dispatch/payment conflict records.
 * The `/internal` service-to-service auth still pending (M4.4).
 
+### Milestone 4.4C — observability and monitoring (implemented)
+
+* One correlation id per ride: accepted or generated at the HTTP edge, validated
+  (`^[A-Za-z0-9._-]{8,64}$`), echoed in `X-Correlation-ID`, written into every
+  event envelope, and restored into the MDC when a consumer handles a message.
+  `causationId` is tracked separately. MDC is cleared before and after every
+  message so pooled threads cannot cross-attribute log lines.
+* One JSON object per line on stdout in all three services: timestamp, level,
+  service, logger, thread, correlationId, causationId, eventId, eventType,
+  aggregateId, operation, outcome, message, exception. A `text-logs` profile
+  provides a human-readable console.
+* Micrometer meters on `/actuator/prometheus`: outbox pending/published/
+  failures/retries, consumer consumed/failed/invalid/duplicates, queue and DLQ
+  depth, dispatch searches/no-driver/assignment/reservation conflicts, payment
+  operations by bounded outcome, reconciliation backlog and outstanding
+  conflicts, trip created/completed/cancelled/dispatch outcomes. No business id
+  is ever a label.
+* Health groups separate liveness (process only) from readiness (db, DynamoDB,
+  messaging); Docker checks liveness so a queue outage cannot restart-loop a
+  container. `/actuator/metrics` and `/actuator/prometheus` need a management
+  bearer token; health and info stay open.
+* Prometheus and Grafana under an optional `observability` profile, with a
+  provisioned Raahi dashboard (health, HTTP throughput/latency, event
+  throughput, outbox backlog, DLQ depth, duplicates, retries, dispatch,
+  payment conflicts, trip lifecycle, JVM).
+* Verified by unit tests (correlation filter, JSON layout, MDC), integration
+  tests in all three services (Prometheus endpoint, health groups, DLQ gauge,
+  correlation through TripRequested/DriverAssigned/TripCompleted/TripCancelled)
+  and the full regression suite. See `docs/M4_4C_OBSERVABILITY.md`.
+
 
 ---
 
@@ -212,20 +242,21 @@ ElasticMQ still has no redrive API.
 
 ---
 
-## Milestone 4.3 — Production hardening (pending)
+## Milestone 4.3 — Production hardening (partly delivered)
 
-* **Idempotency keys** on `POST /api/v1/trips` (header + persisted key table).
+* **Idempotency keys** on `POST /api/v1/trips` (header + persisted key table). — **delivered in M1**
 * **AuthN/AuthZ**: rider identity comes from a signed JWT instead of the body;
-  `riderId` is never trusted from the payload.
+  `riderId` is never trusted from the payload. — still pending
 * **Observability**: Micrometer + Prometheus, structured JSON logs with a
-  correlation id propagated across HTTP and SQS.
+  correlation id propagated across HTTP and SQS. — **delivered in M4.4C**
 * **Resilience**: optimistic-locking retry policy, circuit breaker around the
-  provider adapter, queue back-pressure metrics.
+  provider adapter, queue back-pressure metrics. — partly delivered (retries,
+  conflict handling); a circuit breaker is still pending
 * **Performance**: index review with `EXPLAIN ANALYZE` on the hot paths; load
-  test with k6 or Gatling against the compose stack.
-* **CI**: GitHub Actions running `mvn verify` against service containers.
+  test with k6 or Gatling against the compose stack. — pending
+* **CI**: GitHub Actions running `mvn verify` against service containers. — pending
 * **Contracts**: OpenAPI 3 spec generated from the controllers, plus a
-  consumer-driven contract test between Trip and Dispatch.
+  consumer-driven contract test between Trip and Dispatch. — pending
 
 ---
 

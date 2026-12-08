@@ -61,12 +61,20 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        # health/info open; metrics and prometheus behind the management token.
+        include: health,info,metrics,prometheus
   endpoint:
     health:
       show-details: never
       probes:
         enabled: true
+      group:
+        # Liveness: the JVM only. A database or broker outage must not restart a
+        # container that would come back to the same outage.
+        liveness:
+          include: livenessState
+        readiness:
+          include: readinessState,db,messaging
   info:
     env:
       enabled: true
@@ -78,6 +86,14 @@ info:
     milestone: M3
 
 raahi:
+  management:
+    token: ${RAAHI_MANAGEMENT_TOKEN:raahi-local-management-token}
+  observability:
+    queue-depth-refresh-ms: ${RAAHI_QUEUE_DEPTH_REFRESH_MS:15000}
+    queue-depth-initial-delay-ms: ${RAAHI_QUEUE_DEPTH_INITIAL_DELAY_MS:5000}
+    # Backlog queries are scheduled, never executed on a Prometheus scrape.
+    payment-backlog-refresh-ms: ${RAAHI_PAYMENT_BACKLOG_REFRESH_MS:30000}
+    payment-backlog-initial-delay-ms: ${RAAHI_PAYMENT_BACKLOG_INITIAL_DELAY_MS:10000}
   payments:
     # Platform commission on the gross fare. 0.15 = 15%.
     commission-rate: ${PAYMENT_COMMISSION_RATE:0.15}

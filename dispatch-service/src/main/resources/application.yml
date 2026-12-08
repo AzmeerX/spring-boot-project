@@ -30,12 +30,20 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        # health/info open; metrics and prometheus behind the management token.
+        include: health,info,metrics,prometheus
   endpoint:
     health:
       show-details: never
       probes:
         enabled: true
+      group:
+        # Liveness is the process only. DynamoDB/SQS outages belong to readiness:
+        # restarting the container would not create a table or a queue.
+        liveness:
+          include: livenessState
+        readiness:
+          include: readinessState,dynamodb,messaging
   info:
     env:
       enabled: true
@@ -47,6 +55,11 @@ info:
     milestone: M2
 
 raahi:
+  management:
+    token: ${RAAHI_MANAGEMENT_TOKEN:raahi-local-management-token}
+  observability:
+    queue-depth-refresh-ms: ${RAAHI_QUEUE_DEPTH_REFRESH_MS:15000}
+    queue-depth-initial-delay-ms: ${RAAHI_QUEUE_DEPTH_INITIAL_DELAY_MS:5000}
   internal-auth:
     # Service-to-service credentials for /internal/** and /ops/**. Enabling this
     # without a secret fails startup on purpose; a service must never run able to

@@ -72,8 +72,14 @@ class AssignmentCompletionEventIT extends AbstractDispatchIT {
         assertThat(outboxTypes()).containsExactly(EventTypes.ASSIGNMENT_ACCEPTED);
 
         int before = outboxItems().size();
-        JsonNode completed = post("/internal/v1/dispatch/assignments/" + tripId + "/complete", null).getBody();
+        org.springframework.http.ResponseEntity<JsonNode> completedResponse =
+                post("/internal/v1/dispatch/assignments/" + tripId + "/complete", null);
+        JsonNode completed = completedResponse.getBody();
         assertThat(completed.get("status").asText()).isEqualTo("COMPLETED");
+        // M4.4C: the event carries the completing request's correlation id, which
+        // the filter echoed on the response; it is no longer the trip id.
+        String requestCorrelation = completedResponse.getHeaders().getFirst("X-Correlation-ID");
+        assertThat(requestCorrelation).isNotBlank();
 
         // Exactly one completion event, and the driver returned to AVAILABLE.
         List<Map<String, AttributeValue>> items = outboxItems();
@@ -90,7 +96,7 @@ class AssignmentCompletionEventIT extends AbstractDispatchIT {
         EventEnvelope envelope = codec.decode(item.get("envelope").s());
         assertThat(envelope.getEventType()).isEqualTo(EventTypes.ASSIGNMENT_COMPLETED);
         assertThat(envelope.getAggregateId()).isEqualTo(tripId.toString());
-        assertThat(envelope.getCorrelationId()).isEqualTo(tripId.toString());
+        assertThat(envelope.getCorrelationId()).isEqualTo(requestCorrelation);
         assertThat(envelope.getAggregateVersion()).isEqualTo(4);
         assertThat(envelope.getPayload().get("tripId").asText()).isEqualTo(tripId.toString());
         assertThat(envelope.getPayload().get("driverId").asText()).isEqualTo(driverId.toString());

@@ -16,6 +16,8 @@ import software.amazon.awssdk.services.sqs.model.Message;
 import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
 import software.amazon.awssdk.services.sqs.model.ReceiveMessageResponse;
 
+import com.raahi.dispatch.logging.LogContext;
+
 import java.math.BigDecimal;
 import java.util.UUID;
 
@@ -74,8 +76,12 @@ public class DispatchEventConsumer {
         }
 
         for (Message message : response.messages()) {
+            // Cleared first, so a pooled thread can never carry the previous
+            // message's identity into this one's log lines.
+            LogContext.clear();
             try {
                 EventEnvelope envelope = codec.decode(message.body());
+                LogContext.apply(envelope);
                 UUID tripId = requiredUuid(envelope.getPayload(), "tripId");
                 if (!tripId.toString().equals(envelope.getAggregateId())) {
                     throw new InvalidEventException("aggregateId does not match payload.tripId");
@@ -100,6 +106,9 @@ public class DispatchEventConsumer {
 
                 if (assignments.inboxContains(envelope.getEventId())) {
                     metrics.duplicate();
+                    LogContext.outcome("DUPLICATE");
+                    log.info("dispatch_command_duplicate tripId={} eventId={} correlationId={}",
+                            tripId, envelope.getEventId(), envelope.getCorrelationId());
                     delete(queueUrl, message);
                     continue;
                 }
@@ -126,17 +135,22 @@ public class DispatchEventConsumer {
                     default:
                         metrics.processed();
                 }
+                LogContext.outcome(outcome.name());
                 log.info("trip_requested_processed tripId={} eventId={} correlationId={} outcome={}",
                         tripId, envelope.getEventId(), envelope.getCorrelationId(), outcome);
                 delete(queueUrl, message);
             } catch (InvalidEventException e) {
                 metrics.invalid();
+                LogContext.outcome("INVALID");
                 log.warn("dispatch_command_rejected messageId={} reason={} (left on queue for redrive)",
                         message.messageId(), e.getMessage());
             } catch (RuntimeException e) {
                 metrics.failed();
+                LogContext.outcome("FAILED");
                 log.error("dispatch_command_failed messageId={} error={} (left on queue)",
                         message.messageId(), e.getMessage());
+            } finally {
+                LogContext.clear();
             }
         }
     }
@@ -158,6 +172,7 @@ public class DispatchEventConsumer {
 
         String reason = envelope.getPayload().path("reason").asText(null);
         CancellationOutcome outcome = dispatch.cancelForEvent(tripId, envelope.getEventId(), reason);
+        LogContext.outcome(outcome.name());
 
         if (outcome == CancellationOutcome.CONFLICT_IN_PROGRESS
                 || outcome == CancellationOutcome.CONFLICT_COMPLETED) {

@@ -79,6 +79,10 @@ class PaymentCaptureIT extends AbstractPaymentIT {
     // ------------------------------------------------------------------ helpers
 
     private String tripCompleted(UUID tripId, String fare, String currency) {
+        return tripCompleted(tripId, fare, currency, tripId.toString());
+    }
+
+    private String tripCompleted(UUID tripId, String fare, String currency, String correlationId) {
         ObjectNode payload = mapper.createObjectNode();
         payload.put("tripId", tripId.toString());
         payload.put("riderId", "3f0c8f4e-24b0-4a4e-9f2a-4b1c9d7e5a11");
@@ -88,7 +92,7 @@ class PaymentCaptureIT extends AbstractPaymentIT {
         payload.put("requestedAt", Instant.now().toString());
         payload.put("completedAt", Instant.now().toString());
         EventEnvelope envelope = codec.event(EventTypes.TRIP_COMPLETED, tripId, 5,
-                tripId.toString(), null, payload, Instant.now());
+                correlationId, null, payload, Instant.now());
         return codec.encode(envelope);
     }
 
@@ -145,6 +149,37 @@ class PaymentCaptureIT extends AbstractPaymentIT {
     }
 
     // -------------------------------------------------------------------- tests
+
+    @Test
+    @DisplayName("Correlation: TripCompleted is handled under the producer's correlation id, then the MDC is cleared")
+    void correlationSurvivesTripCompletedAndMdcIsCleared() {
+        UUID tripId = UUID.randomUUID();
+        authorizedPaymentFor(tripId);
+
+        ch.qos.logback.classic.Logger consumerLogger = (ch.qos.logback.classic.Logger)
+                org.slf4j.LoggerFactory.getLogger(PaymentEventConsumer.class);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<>();
+        appender.start();
+        consumerLogger.addAppender(appender);
+
+        try {
+            send(tripCompleted(tripId, "1000.00", "AED", "corr-payment-0001"));
+            consumer.poll();
+        } finally {
+            consumerLogger.detachAppender(appender);
+        }
+
+        assertThat(appender.list)
+                .as("the handler logged under the event's correlation id")
+                .anyMatch(event -> "corr-payment-0001"
+                        .equals(event.getMDCPropertyMap().get("correlationId")));
+        assertThat(appender.list)
+                .anyMatch(event -> "TripCompleted"
+                        .equals(event.getMDCPropertyMap().get("eventType")));
+        // The consumer thread is pooled: nothing may survive the message.
+        assertThat(org.slf4j.MDC.get("correlationId")).isNull();
+    }
 
     @Test
     @DisplayName("D/E: TripCompleted captures the authorized payment and books one balanced journal")

@@ -12,6 +12,8 @@ import com.raahi.trip.messaging.EventEnvelope;
 import com.raahi.trip.messaging.EventTypes;
 import com.raahi.trip.messaging.OutboxStore;
 import com.raahi.trip.domain.exception.TripNotFoundException;
+import com.raahi.trip.logging.CorrelationContext;
+import com.raahi.trip.metrics.TripMetrics;
 import com.raahi.trip.repository.TripRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -45,6 +47,7 @@ public class TripService {
     private final EventCodec eventCodec;
     private final ObjectMapper objectMapper;
     private final Clock clock;
+    private final TripMetrics metrics;
 
     public TripService(TripRepository tripRepository,
                        FareCalculator fareCalculator,
@@ -52,7 +55,8 @@ public class TripService {
                        OutboxStore outbox,
                        EventCodec eventCodec,
                        ObjectMapper objectMapper,
-                       Clock clock) {
+                       Clock clock,
+                       TripMetrics metrics) {
         this.tripRepository = tripRepository;
         this.fareCalculator = fareCalculator;
         this.idempotencyGuard = idempotencyGuard;
@@ -60,6 +64,7 @@ public class TripService {
         this.eventCodec = eventCodec;
         this.objectMapper = objectMapper;
         this.clock = clock;
+        this.metrics = metrics;
     }
 
     /**
@@ -77,6 +82,22 @@ public class TripService {
      */
     @Transactional
     public TripCreationResult createTrip(UUID riderId, GeoPoint pickup, GeoPoint dropoff, String idempotencyKey) {
+        return createTrip(riderId, pickup, dropoff, idempotencyKey,
+                CorrelationContext.currentCorrelationIdOrGenerate());
+    }
+
+    /**
+     * Same use case, with the caller's correlation id made explicit.
+     *
+     * <p>The id is the one the HTTP request was given; it is written into the
+     * TripRequested envelope so Dispatch and Payment log the same ride under the
+     * same value. Passing it in (rather than reading MDC inside the domain flow)
+     * keeps the service callable from a test or a scheduled job without a request
+     * context.</p>
+     */
+    @Transactional
+    public TripCreationResult createTrip(UUID riderId, GeoPoint pickup, GeoPoint dropoff,
+                                         String idempotencyKey, String correlationId) {
         Objects.requireNonNull(riderId, "riderId");
         Objects.requireNonNull(pickup, "pickup");
         Objects.requireNonNull(dropoff, "dropoff");
@@ -89,9 +110,12 @@ public class TripService {
         }
 
         Instant now = Instant.now(clock);
+        String resolvedCorrelation = correlationId == null || correlationId.isEmpty()
+                ? CorrelationContext.currentCorrelationIdOrGenerate() : correlationId;
 
         if (!StringUtils.hasText(idempotencyKey)) {
-            return TripCreationResult.created(createTripEntity(riderId, pickup, dropoff, now));
+            return TripCreationResult.created(
+                    createTripEntity(riderId, pickup, dropoff, now, resolvedCorrelation));
         }
 
         String key = idempotencyKey.trim();
@@ -102,10 +126,11 @@ public class TripService {
             UUID tripId = replayOf.get();
             Trip existing = tripRepository.findById(tripId)
                     .orElseThrow(() -> new TripNotFoundException(tripId));
+            metrics.idempotentReplay();
             return TripCreationResult.replayed(existing);
         }
 
-        Trip trip = createTripEntity(riderId, pickup, dropoff, now);
+        Trip trip = createTripEntity(riderId, pickup, dropoff, now, resolvedCorrelation);
         idempotencyGuard.complete(key, trip.getId());
         return TripCreationResult.created(trip);
     }
@@ -137,9 +162,17 @@ public class TripService {
      */
     @Transactional
     public Trip cancelTrip(UUID tripId, String reason) {
+        return cancelTrip(tripId, reason, CorrelationContext.currentCorrelationIdOrGenerate());
+    }
+
+    /** Cancellation with the caller's correlation id carried into TripCancelled. */
+    @Transactional
+    public Trip cancelTrip(UUID tripId, String reason, String correlationId) {
         Trip trip = tripRepository.findById(tripId)
                 .orElseThrow(() -> new TripNotFoundException(tripId));
         Instant now = Instant.now(clock);
+        String resolvedCorrelation = correlationId == null || correlationId.isEmpty()
+                ? CorrelationContext.currentCorrelationIdOrGenerate() : correlationId;
 
         // Throws (409) for a terminal trip, so the outbox row below is only written
         // when the cancellation actually happened. A repeated request therefore has
@@ -160,15 +193,17 @@ public class TripService {
         // slot in the trip-scoped sequence. `causationId` is null: the rider's
         // request is the cause, and it has no event of its own.
         EventEnvelope event = eventCodec.event(EventTypes.TRIP_CANCELLED, trip.getId(),
-                TRIP_CANCELLED_VERSION, trip.getId().toString(), null, payload, now);
+                TRIP_CANCELLED_VERSION, resolvedCorrelation, null, payload, now);
         outbox.enqueue(UUID.randomUUID(), event, eventCodec.encode(event), now);
+        metrics.cancelled();
 
         // Managed entity: the state change is flushed on commit. save() is kept
         // explicit so the returned instance is unambiguously the persisted one.
         return tripRepository.save(trip);
     }
 
-    private Trip createTripEntity(UUID riderId, GeoPoint pickup, GeoPoint dropoff, Instant now) {
+    private Trip createTripEntity(UUID riderId, GeoPoint pickup, GeoPoint dropoff,
+                                  Instant now, String correlationId) {
         FareEstimate estimate = fareCalculator.estimate(pickup, dropoff);
         // dispatchStatus starts as PENDING in the entity itself, so this insert is
         // the only write: the outbox row below commits with it or not at all.
@@ -187,8 +222,9 @@ public class TripService {
         payload.put("requestedAt", trip.getRequestedAt().toString());
 
         EventEnvelope envelope = eventCodec.event(EventTypes.TRIP_REQUESTED, trip.getId(), 1,
-                trip.getId().toString(), null, payload, now);
+                correlationId, null, payload, now);
         outbox.enqueue(UUID.randomUUID(), envelope, eventCodec.encode(envelope), now);
+        metrics.created();
         return trip;
     }
 

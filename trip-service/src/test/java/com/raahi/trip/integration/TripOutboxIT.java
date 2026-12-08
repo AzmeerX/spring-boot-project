@@ -135,9 +135,15 @@ class TripOutboxIT {
                 .build()).messages();
     }
 
+    private static final String CORRELATION = "corr-outbox-0001";
+
     private UUID createTrip() {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
+        // The request's correlation id is what the envelope must carry in M4.4C;
+        // without an explicit value the service generates one, which this test
+        // could not assert against.
+        headers.set("X-Correlation-ID", CORRELATION);
         ResponseEntity<JsonNode> response = rest.exchange("/api/v1/trips", HttpMethod.POST,
                 new HttpEntity<>("{\"riderId\":\"3f0c8f4e-24b0-4a4e-9f2a-4b1c9d7e5a11\","
                         + "\"pickupLatitude\":25.080000,\"pickupLongitude\":55.140000,"
@@ -199,7 +205,7 @@ class TripOutboxIT {
         assertThat(envelope.getEventType()).isEqualTo(EventTypes.TRIP_REQUESTED);
         assertThat(envelope.getEventId()).isEqualTo(eventId.toString());
         assertThat(envelope.getAggregateId()).isEqualTo(tripId.toString());
-        assertThat(envelope.getCorrelationId()).isEqualTo(tripId.toString());
+        assertThat(envelope.getCorrelationId()).isEqualTo(CORRELATION);
         assertThat(envelope.getPayload().get("tripId").asText()).isEqualTo(tripId.toString());
     }
 

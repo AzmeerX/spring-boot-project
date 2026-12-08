@@ -10,6 +10,8 @@ import software.amazon.awssdk.services.sqs.model.Message;
 import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
 import software.amazon.awssdk.services.sqs.model.ReceiveMessageResponse;
 
+import com.raahi.trip.logging.LogContext;
+
 /**
  * Long-polls {@code raahi-trip-events} and applies each event.
  *
@@ -62,23 +64,34 @@ public class TripEventConsumer {
         }
 
         for (Message message : response.messages()) {
+            // Cleared first, so a pooled thread can never carry the previous
+            // message's identity into this one's log lines.
+            LogContext.clear();
             try {
                 EventEnvelope envelope = codec.decode(message.body());
+                LogContext.apply(envelope);
                 TripEventHandler.Outcome outcome = handler.handle(envelope);
                 if (outcome == TripEventHandler.Outcome.DUPLICATE) {
                     metrics.duplicate();
                 } else {
                     metrics.consumed();
                 }
+                LogContext.outcome(outcome.name());
                 delete(queueUrl, message);
             } catch (InvalidEventException e) {
                 metrics.invalid();
+                LogContext.outcome("INVALID");
                 log.warn("event_rejected eventId={} reason={} (message left on queue for redrive)",
                         message.messageId(), e.getMessage());
             } catch (RuntimeException e) {
                 metrics.failed();
+                LogContext.outcome("FAILED");
                 log.error("event_processing_failed messageId={} error={} (message left on queue)",
                         message.messageId(), e.getMessage());
+            } finally {
+                // Also cleared after the last message, not only before the next
+                // one: the thread goes back to the pool either way.
+                LogContext.clear();
             }
         }
     }

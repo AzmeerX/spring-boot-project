@@ -116,6 +116,10 @@ class DispatchEventConsumerIT extends AbstractDispatchIT {
     }
 
     private String tripRequested(UUID tripId) {
+        return tripRequested(tripId, tripId.toString());
+    }
+
+    private String tripRequested(UUID tripId, String correlationId) {
         ObjectNode payload = mapper.createObjectNode();
         payload.put("tripId", tripId.toString());
         payload.put("riderId", UUID.randomUUID().toString());
@@ -125,7 +129,7 @@ class DispatchEventConsumerIT extends AbstractDispatchIT {
         payload.put("currency", "AED");
         payload.put("requestedAt", Instant.now().toString());
         EventEnvelope envelope = codec.event(EventTypes.TRIP_REQUESTED, tripId, 1,
-                tripId.toString(), null, payload, Instant.now());
+                correlationId, null, payload, Instant.now());
         return codec.encode(envelope);
     }
 
@@ -186,6 +190,54 @@ class DispatchEventConsumerIT extends AbstractDispatchIT {
             }
         }
         throw new AssertionError("no message became visible on " + queueUrl + " within " + timeoutMs + " ms");
+    }
+
+    @Test
+    @DisplayName("N: duplicate deliveries keep the same correlation id and are logged as duplicates")
+    void duplicateDeliveryKeepsCorrelation() {
+        registerDriver();
+        UUID tripId = UUID.randomUUID();
+        String correlation = "corr-dup-0002";
+        String body = tripRequested(tripId, correlation);
+        send(body);
+        send(body);
+
+        ch.qos.logback.classic.Logger consumerLogger = (ch.qos.logback.classic.Logger)
+                org.slf4j.LoggerFactory.getLogger(DispatchEventConsumer.class);
+        ch.qos.logback.core.read.ListAppender<ch.qos.logback.classic.spi.ILoggingEvent> appender =
+                new ch.qos.logback.core.read.ListAppender<>();
+        appender.start();
+        consumerLogger.addAppender(appender);
+        try {
+            consumer.poll();
+        } finally {
+            consumerLogger.detachAppender(appender);
+        }
+
+        long correlated = appender.list.stream()
+                .filter(e -> correlation.equals(e.getMDCPropertyMap().get("correlationId")))
+                .count();
+        assertThat(correlated).as("both deliveries logged under the same correlation id").isEqualTo(2);
+        assertThat(outboxCount()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("M: DriverAssigned carries the request's correlation id and names TripRequested as cause")
+    void correlationPropagatesIntoDriverAssigned() {
+        registerDriver();
+        UUID tripId = UUID.randomUUID();
+        String correlation = "corr-dispatch-0001";
+        send(tripRequested(tripId, correlation));
+
+        consumer.poll();
+
+        assertThat(outboxCount()).isEqualTo(1);
+        Map<String, AttributeValue> item = outboxItems().get(0);
+        EventEnvelope emitted = codec.decode(item.get("envelope").s());
+        assertThat(emitted.getEventType()).isEqualTo(EventTypes.DRIVER_ASSIGNED);
+        assertThat(emitted.getCorrelationId()).isEqualTo(correlation);
+        assertThat(emitted.getCausationId()).isNotBlank();
+        assertThat(UUID.fromString(emitted.getCausationId())).isNotNull();
     }
 
     @Test

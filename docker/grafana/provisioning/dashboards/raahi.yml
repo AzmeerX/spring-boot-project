@@ -1,0 +1,14 @@
+apiVersion: 1
+
+providers:
+  # Dashboards are files on disk, provisioned read-only: the stack works from a
+  # fresh clone with no accounts, no imports and no clicking.
+  - name: raahi
+    orgId: 1
+    folder: Raahi
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards

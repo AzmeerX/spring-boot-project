@@ -46,23 +46,40 @@ public class DispatchOutboxStore {
     }
 
     public List<OutboxRecord> pending(int limit, Instant now) {
-        ScanResponse response = client.scan(ScanRequest.builder()
-                .tableName(outboxTable)
-                .filterExpression("#s = :pending AND nextAttemptAt <= :now")
-                .expressionAttributeNames(Collections.singletonMap("#s", STATUS))
-                .expressionAttributeValues(values(
-                        ":pending", string("PENDING"),
-                        ":now", number(now.getEpochSecond())))
-                .limit(limit)
-                .build());
+        // A Scan's Limit is applied BEFORE the filter: asking for `limit` items
+        // can return zero matches when the first page is all published rows, which
+        // strands pending events once the table has history. Pagination is the
+        // only correct way to combine Limit with FilterExpression on a Scan.
         List<OutboxRecord> records = new ArrayList<>();
-        for (Map<String, AttributeValue> item : response.items()) {
-            records.add(new OutboxRecord(
-                    item.get(EVENT_ID).s(),
-                    item.get(EVENT_TYPE).s(),
-                    item.get(ENVELOPE).s(),
-                    Integer.parseInt(item.get(ATTEMPTS).n()),
-                    Long.parseLong(item.get(NEXT_ATTEMPT_AT).n())));
+        Map<String, AttributeValue> startKey = null;
+        while (records.size() < limit) {
+            ScanRequest.Builder request = ScanRequest.builder()
+                    .tableName(outboxTable)
+                    .filterExpression("#s = :pending AND nextAttemptAt <= :now")
+                    .expressionAttributeNames(Collections.singletonMap("#s", STATUS))
+                    .expressionAttributeValues(values(
+                            ":pending", string("PENDING"),
+                            ":now", number(now.getEpochSecond())))
+                    .limit(limit);
+            if (startKey != null) {
+                request.exclusiveStartKey(startKey);
+            }
+            ScanResponse response = client.scan(request.build());
+            for (Map<String, AttributeValue> item : response.items()) {
+                if (records.size() == limit) {
+                    break;
+                }
+                records.add(new OutboxRecord(
+                        item.get(EVENT_ID).s(),
+                        item.get(EVENT_TYPE).s(),
+                        item.get(ENVELOPE).s(),
+                        Integer.parseInt(item.get(ATTEMPTS).n()),
+                        Long.parseLong(item.get(NEXT_ATTEMPT_AT).n())));
+            }
+            startKey = response.lastEvaluatedKey();
+            if (startKey == null || startKey.isEmpty()) {
+                break;
+            }
         }
         return records;
     }

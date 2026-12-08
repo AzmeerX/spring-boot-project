@@ -60,6 +60,13 @@ Infrastructure running locally:
   `X-Raahi-Actor`, and recorded in `ops_audit`. Captured money can only be
   referred to the refund workflow — no endpoint can reverse it. See
   [docs/M4_4B_OPERATOR_TOOLING.md](docs/M4_4B_OPERATOR_TOOLING.md).
+* **Observability (M4.4C)** — one correlation id per ride, carried in
+  `X-Correlation-ID`, through every event envelope and into every log line.
+  All services emit one JSON object per line; Micrometer exposes business and
+  messaging meters on `/actuator/prometheus`, with liveness/readiness groups and
+  a protected management surface. Prometheus + Grafana run under an optional
+  `observability` profile with a provisioned Raahi dashboard. See
+  [docs/M4_4C_OBSERVABILITY.md](docs/M4_4C_OBSERVABILITY.md).
 
 > **Internal authentication (M4.4)** — `/internal/**` and `/ops/**` require an
 > HMAC-signed request: `X-Raahi-Timestamp`, `X-Raahi-Nonce` and
@@ -90,6 +97,8 @@ Infrastructure running locally:
 | NoSQL (local) | DynamoDB Local | `latest` |
 | Messaging (local) | ElasticMQ (SQS API) | `elasticmq-native` |
 | Tests | JUnit 5 + Mockito + AssertJ, Spring `MockMvc`, `TestRestTemplate` | Boot-managed |
+| Metrics | Micrometer + Spring Boot Actuator (Prometheus registry) | Boot-managed |
+| Monitoring (local) | Prometheus + Grafana (optional `observability` profile) | 2.51 / 10.4 |
 | Orchestration | Docker Compose | v2 |
 
 ---
@@ -670,6 +679,62 @@ delivery.
 
 Design detail and the full failure taxonomy:
 [`docs/M4_2_PAYMENT_INTEGRATION.md`](docs/M4_2_PAYMENT_INTEGRATION.md).
+
+---
+
+## Observability (Milestone 4.4C)
+
+Every request gets a correlation id: send `X-Correlation-ID` (8–64 characters
+of `[A-Za-z0-9._-]`) or let the service generate a UUID. It is echoed on the
+response, carried through `TripRequested → DriverAssigned → AssignmentCompleted
+→ TripCompleted`, and printed on every log line, so one id finds the whole ride:
+
+```bash
+docker logs raahi-trip-service     --since 10m | grep '"correlationId":"corr-123"'
+docker logs raahi-dispatch-service --since 10m | grep '"correlationId":"corr-123"'
+docker logs raahi-payment-service  --since 10m | grep '"correlationId":"corr-123"'
+```
+
+Logs are JSON (`jq` or any parser works). For a human-readable console:
+
+```bash
+SPRING_PROFILES_ACTIVE=text-logs docker compose up --build -d trip-service
+```
+
+Metrics are on `/actuator/prometheus` and require the management token:
+
+```bash
+docker exec raahi-trip-service curl -s \
+  -H "Authorization: Bearer raahi-local-management-token" \
+  http://localhost:8080/actuator/prometheus | grep '^raahi_'
+```
+
+Health separates "alive" from "ready":
+
+```bash
+docker exec raahi-trip-service curl -s http://localhost:8080/actuator/health/liveness
+docker exec raahi-trip-service curl -s http://localhost:8080/actuator/health/readiness
+```
+
+Start the optional monitoring stack (it does not start with the six normal
+containers):
+
+```bash
+docker compose --profile observability up -d prometheus grafana
+# Prometheus: http://localhost:9090
+# Grafana:    http://localhost:3000  (admin / admin)
+#             folder "Raahi" -> "Raahi — service overview"
+```
+
+The dashboard shows service up, HTTP throughput and p95 latency, event
+throughput, outbox backlog, DLQ depth, duplicate deliveries, publish retries,
+dispatch no-driver rate, payment conflicts and backlog, payment operations, trip
+lifecycle and JVM heap. Prometheus and Grafana use named volumes; stop them
+without touching the application with
+`docker compose --profile observability stop prometheus grafana`.
+
+Full design notes, metric names, labels and test coverage:
+[docs/M4_4C_OBSERVABILITY.md](docs/M4_4C_OBSERVABILITY.md).
 
 ---
 

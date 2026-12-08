@@ -134,6 +134,8 @@ services:
       RAAHI_EVENT_HMAC_SECRET: ${RAAHI_EVENT_HMAC_SECRET:-raahi-local-dev-event-secret-0123456789}
       RAAHI_DISPATCH_QUEUE: ${RAAHI_DISPATCH_QUEUE:-raahi-dispatch-commands}
       RAAHI_TRIP_QUEUE: ${RAAHI_TRIP_QUEUE:-raahi-trip-events}
+      # Guards /actuator/metrics and /actuator/prometheus; health stays open.
+      RAAHI_MANAGEMENT_TOKEN: ${RAAHI_MANAGEMENT_TOKEN:-raahi-local-management-token}
       AWS_REGION: ${AWS_REGION:-us-east-1}
       AWS_ACCESS_KEY_ID: local
       AWS_SECRET_ACCESS_KEY: local
@@ -145,7 +147,9 @@ services:
       elasticmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health"]
+      # Liveness, not the composite health: a temporary queue or database outage
+      # must not mark a healthy container unhealthy (and so never restart-loops).
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health/liveness"]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -226,13 +230,14 @@ services:
       DISPATCH_CANCELLATIONS_TABLE: ${DISPATCH_CANCELLATIONS_TABLE:-raahi-dispatch-cancellations}
       DISPATCH_INCIDENTS_TABLE: ${DISPATCH_INCIDENTS_TABLE:-raahi-dispatch-incidents}
       RAAHI_INTERNAL_AUTH_SECRET: ${RAAHI_INTERNAL_AUTH_SECRET:-raahi-local-internal-signing-secret-dev}
+      RAAHI_MANAGEMENT_TOKEN: ${RAAHI_MANAGEMENT_TOKEN:-raahi-local-management-token}
     depends_on:
       dynamodb:
         condition: service_healthy
       elasticmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8081/actuator/health"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8081/actuator/health/liveness"]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -308,13 +313,14 @@ services:
       RAAHI_SQS_ENDPOINT: http://elasticmq:9324
       RAAHI_EVENT_HMAC_SECRET: ${RAAHI_EVENT_HMAC_SECRET:-raahi-local-dev-event-secret-0123456789}
       RAAHI_PAYMENT_QUEUE: ${RAAHI_PAYMENT_QUEUE:-raahi-payment-commands}
+      RAAHI_MANAGEMENT_TOKEN: ${RAAHI_MANAGEMENT_TOKEN:-raahi-local-management-token}
     depends_on:
       postgres:
         condition: service_healthy
       elasticmq:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8082/actuator/health"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8082/actuator/health/liveness"]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -387,7 +393,61 @@ services:
     networks:
       - raahi
 
+  # ---------------------------------------------------------------------------
+  # Observability (profile: observability). Deliberately optional: the six
+  # application services start without it, and this never becomes a dependency of
+  # a healthy request path.
+  # ---------------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v2.51.2
+    container_name: raahi-prometheus
+    profiles: ["observability"]
+    # Same network as the services: a scrape target is only reachable inside it.
+    networks:
+      - raahi
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=6h"
+    volumes:
+      - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - raahi_prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9090/-/healthy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  grafana:
+    image: grafana/grafana:10.4.2
+    container_name: raahi-grafana
+    profiles: ["observability"]
+    networks:
+      - raahi
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    volumes:
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./docker/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - raahi_grafana_data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:3000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
 volumes:
+  raahi_prometheus_data:
+  raahi_grafana_data:
   postgres-data:
   dynamodb-data:
   maven-repository:

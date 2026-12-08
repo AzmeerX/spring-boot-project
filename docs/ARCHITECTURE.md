@@ -1109,3 +1109,101 @@ taken from configuration — an operator cannot name an arbitrary queue.
 | What died in the DLQ, and why? | `GET /ops/v1/messaging/dlq` |
 | Push it back | `POST /ops/v1/messaging/dlq/replay` |
 | Who did what? | `GET /ops/v1/audit` |
+
+
+---
+
+## 18. Observability (M4.4C)
+
+The goal is one ride traceable across three services without adding a tracing
+vendor. Correlation ids in envelopes plus structured logs answer the question
+"what happened to trip X, and in which service" with only the local stack.
+
+### 18.1 Correlation contract
+
+`CorrelationFilter` runs before authentication and is the only producer of
+request identity:
+
+1. `X-Correlation-ID` is accepted when it matches `^[A-Za-z0-9._-]{8,64}$`.
+2. Otherwise a UUID is generated. An invalid value is **replaced, not
+   rejected** — observability must not break a ride, and an attacker-controlled
+   string must not enter a log file or a label.
+3. The value goes into the MDC, is echoed on the response, and is removed in a
+   `finally` block.
+
+`X-Causation-ID` is separate and optional: it names the event or request that
+caused this one. `causationId` is therefore never generated — "no cause" is a
+real answer.
+
+Trip passes the request id into `TripRequested`; Dispatch copies it into
+`DriverAssigned` and sets `causationId` to the TripRequested event id; Trip's
+`AssignmentCompleted` handling copies it into `TripCompleted`; Payment's consumer
+restores it from the envelope before touching the payment. A duplicate delivery
+re-applies the same envelope, so redelivery does not create a second identity.
+
+### 18.2 Why the MDC is cleared twice
+
+Consumers clear before each message *and* in a `finally`. The first clear protects
+against a value leaked by something outside the loop; the second protects the
+thread pool from the message just handled. Both are cheap; one without the other
+leaves a path where a pooled thread logs under another ride's id.
+
+### 18.3 JSON logging
+
+`JsonLogLayout` is a whitelist: timestamp (UTC), level, service, logger, thread,
+correlationId, causationId, eventId, eventType, aggregateId, operation, outcome,
+message and exception class/message. It never enumerates headers, bodies or the
+environment, which is what makes "no secrets in logs" a property of the design
+rather than a review checklist. The layout escapes quotes, backslashes and
+control characters, so a stack trace or a payload fragment cannot break the
+one-object-per-line contract.
+
+The `text-logs` Spring profile swaps the appender for a human-readable pattern;
+the JSON appender remains the default because Docker output is consumed by tools.
+
+### 18.4 Metrics and cardinality
+
+Micrometer counters are registered once per bounded label set. Business ids are
+never labels: a trip id as a label would create a new time series per ride and
+make the scrape endpoint grow without bound. The ids stay in logs, where they are
+searched by value.
+
+Queue depth and payment backlog are refreshed by scheduled probes rather than
+evaluated during a scrape. A scrape-time callback would turn Prometheus's interval
+into broker or database load, and a failing callback would make the metrics
+endpoint itself unhealthy. A failed probe keeps the last value: reporting zero
+would read as "the backlog drained".
+
+HTTP metrics come from Boot's `http_server_requests_seconds_*`, whose `uri` label
+is the controller template (`/api/v1/trips/{tripId}`), not the concrete path.
+
+### 18.5 Health: alive versus ready
+
+| Group | Contents | Failure means |
+|---|---|---|
+| liveness | `livenessState` | the process cannot make progress; restart it |
+| readiness | `readinessState`, `db`, `messaging`, `dynamodb` | do not send traffic or expect event processing yet |
+
+Docker health checks use **liveness**. If they used the composite health, an
+ElasticMQ restart would mark three healthy containers unhealthy and, with a
+restart policy, produce a restart loop that fixes nothing. Readiness is the
+signal a load balancer or an orchestrator should use.
+
+The `messaging` indicator reports the last queue-depth probe and is `UP` before
+the first probe (`probed=false`), so start-up ordering does not flap.
+
+### 18.6 Management surface
+
+`/actuator/health` and `/actuator/info` are open for health checks.
+`/actuator/metrics` and `/actuator/prometheus` require a bearer token
+(`RAAHI_MANAGEMENT_TOKEN`, constant-time comparison). No `env`, `beans`,
+`heapdump`, `threaddump`, `configprops` or `shutdown` endpoint is exposed.
+Prometheus carries the token in its scrape configuration.
+
+### 18.7 Monitoring stack
+
+Prometheus and Grafana are an optional Compose profile. Prometheus scrapes the
+three services over the compose network; Grafana is provisioned from files
+(datasource + dashboard provider + dashboard JSON), so a fresh clone renders the
+dashboard with no account and no internet. The application containers have no
+dependency on either.

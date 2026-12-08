@@ -6,6 +6,8 @@ import com.raahi.payment.gateway.GatewayOutcome;
 import com.raahi.payment.gateway.GatewayResult;
 import com.raahi.payment.gateway.PaymentGateway;
 import com.raahi.payment.repository.PaymentRepository;
+import com.raahi.payment.logging.LogContext;
+import com.raahi.payment.metrics.PaymentMessagingMetrics;
 import com.raahi.payment.service.PaymentCancellationHandler;
 import com.raahi.payment.service.PaymentCaptureHandler;
 import com.raahi.payment.service.RequestFingerprint;
@@ -48,6 +50,7 @@ public class PaymentEventConsumer {
     private final PaymentCaptureHandler capture;
     private final PaymentCancellationHandler cancellation;
     private final Clock clock;
+    private final PaymentMessagingMetrics metrics;
 
     public PaymentEventConsumer(SqsClient sqs,
                                 MessagingProperties properties,
@@ -57,7 +60,8 @@ public class PaymentEventConsumer {
                                 PaymentGateway gateway,
                                 PaymentCaptureHandler capture,
                                 PaymentCancellationHandler cancellation,
-                                Clock clock) {
+                                Clock clock,
+                                PaymentMessagingMetrics metrics) {
         this.sqs = sqs;
         this.properties = properties;
         this.codec = codec;
@@ -67,6 +71,7 @@ public class PaymentEventConsumer {
         this.capture = capture;
         this.cancellation = cancellation;
         this.clock = clock;
+        this.metrics = metrics;
     }
 
     @Scheduled(fixedDelayString = "${raahi.messaging.consumer-delay-ms:500}",
@@ -85,21 +90,33 @@ public class PaymentEventConsumer {
                     .visibilityTimeout(properties.getVisibilitySeconds())
                     .build()).messages();
         } catch (RuntimeException e) {
+            metrics.failed();
             log.warn("payment_queue_receive_failed error={}", e.getMessage());
             return;
         }
 
         for (Message message : messages) {
+            // Cleared first (and again in the finally): consumer threads are reused.
+            LogContext.clear();
             try {
                 if (handle(message.body())) {
+                    metrics.consumed();
                     delete(queueUrl, message);
+                } else {
+                    metrics.retry();
                 }
             } catch (InvalidEventException e) {
+                metrics.invalid();
+                LogContext.outcome("INVALID");
                 log.warn("payment_event_rejected messageId={} reason={} (left on queue for redrive)",
                         message.messageId(), e.getMessage());
             } catch (RuntimeException e) {
+                metrics.failed();
+                LogContext.outcome("FAILED");
                 log.warn("payment_event_failed messageId={} error={} (left on queue)",
                         message.messageId(), e.getMessage());
+            } finally {
+                LogContext.clear();
             }
         }
     }
@@ -107,6 +124,17 @@ public class PaymentEventConsumer {
     /** @return true when the message has been fully handled and may be deleted */
     private boolean handle(String body) {
         EventEnvelope envelope = codec.decode(body);
+        // Correlation comes from the event, not from the thread: the same id the
+        // rider's HTTP request got, carried through the outbox.
+        LogContext.apply(envelope);
+        try {
+            return handleDecoded(envelope);
+        } finally {
+            LogContext.clear();
+        }
+    }
+
+    private boolean handleDecoded(EventEnvelope envelope) {
         UUID tripId = UUID.fromString(requireText(envelope, "tripId"));
 
         if (EventTypes.TRIP_CANCELLED.equals(envelope.getEventType())) {
@@ -171,6 +199,7 @@ public class PaymentEventConsumer {
 
         PaymentCaptureHandler.Outcome outcome =
                 capture.apply(envelope, payment.getId(), result, providerReference);
+        LogContext.outcome(outcome.name());
         log.info("payment_event_handled eventId={} tripId={} outcome={}",
                 envelope.getEventId(), tripId, outcome);
         return true;

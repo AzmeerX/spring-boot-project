@@ -7,6 +7,7 @@ import com.raahi.dispatch.domain.Geo;
 import com.raahi.dispatch.domain.GeoGrid;
 import com.raahi.dispatch.domain.GeoPoint;
 import com.raahi.dispatch.domain.exception.InvalidRequestException;
+import com.raahi.dispatch.metrics.DispatchMetrics;
 import com.raahi.dispatch.repository.DriverRepository;
 import org.springframework.stereotype.Service;
 
@@ -40,14 +41,18 @@ public class NearbyDriverService {
     private final DriverRepository drivers;
     private final DispatchProperties properties;
     private final Clock clock;
+    private final DispatchMetrics metrics;
 
-    public NearbyDriverService(DriverRepository drivers, DispatchProperties properties, Clock clock) {
+    public NearbyDriverService(DriverRepository drivers, DispatchProperties properties, Clock clock,
+                               DispatchMetrics metrics) {
         this.drivers = drivers;
         this.properties = properties;
         this.clock = clock;
+        this.metrics = metrics;
     }
 
     public List<DriverCandidate> findNearby(GeoPoint center, BigDecimal requestedRadiusKm) {
+        metrics.nearbySearch();
         BigDecimal radiusKm = resolveRadius(requestedRadiusKm);
         DispatchProperties.Search search = properties.getSearch();
 
