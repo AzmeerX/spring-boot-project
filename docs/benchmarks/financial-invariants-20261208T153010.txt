@@ -1,0 +1,6 @@
+Raahi financial invariant checks — 2026-12-08T10:30:10Z
+
+capture journals per trip > 1: unbalanced journals: journals whose entries do not net to zero: payments refunded > captured: payments captured > amount: duplicate capture journals for one payment: 
+immutable ledger (expected: trigger rejects):
+LINE 1: update ledger_entries set amount = amount + 1 where id = (se...
+               ^

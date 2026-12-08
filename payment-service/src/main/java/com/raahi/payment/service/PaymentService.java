@@ -12,6 +12,7 @@ import com.raahi.payment.domain.LedgerEntry;
 import com.raahi.payment.domain.LedgerJournal;
 import com.raahi.payment.domain.OperationType;
 import com.raahi.payment.domain.Payment;
+import com.raahi.payment.metrics.PaymentMetrics;
 import com.raahi.payment.domain.PaymentStatus;
 import com.raahi.payment.domain.Refund;
 import com.raahi.payment.domain.RefundStatus;
@@ -19,6 +20,8 @@ import com.raahi.payment.exception.ConcurrentOperationException;
 import com.raahi.payment.exception.DuplicatePaymentForTripException;
 import com.raahi.payment.exception.GatewayUnavailableException;
 import com.raahi.payment.exception.InvalidPaymentStateException;
+import com.raahi.payment.exception.TripCancelledException;
+import com.raahi.payment.messaging.PaymentTripCancellations;
 import com.raahi.payment.exception.PaymentNotFoundException;
 import com.raahi.payment.exception.RefundExceedsCapturedException;
 import com.raahi.payment.gateway.GatewayOutcome;
@@ -67,7 +70,9 @@ public class PaymentService {
     private final TransactionTemplate tx;
     private final ObjectMapper objectMapper;
     private final ApiErrorWriter errorWriter;
+    private final PaymentTripCancellations cancellations;
     private final Clock clock;
+    private final PaymentMetrics metrics;
 
     public PaymentService(PaymentRepository payments,
                           RefundRepository refunds,
@@ -78,7 +83,9 @@ public class PaymentService {
                           TransactionTemplate tx,
                           ObjectMapper objectMapper,
                           ApiErrorWriter errorWriter,
-                          Clock clock) {
+                          PaymentTripCancellations cancellations,
+                          Clock clock,
+                          PaymentMetrics metrics) {
         this.payments = payments;
         this.refunds = refunds;
         this.gateway = gateway;
@@ -88,7 +95,19 @@ public class PaymentService {
         this.tx = tx;
         this.objectMapper = objectMapper;
         this.errorWriter = errorWriter;
+        this.cancellations = cancellations;
         this.clock = clock;
+        this.metrics = metrics;
+    }
+
+    /**
+     * The trip state is authoritative for money: a cancelled trip may neither
+     * receive a payment nor move money through one.
+     */
+    private void requireNotCancelled(UUID tripId) {
+        if (cancellations.exists(tripId)) {
+            throw new TripCancelledException(tripId, cancellations.outcomeOf(tripId));
+        }
     }
 
     // ------------------------------------------------------------------ create
@@ -112,6 +131,11 @@ public class PaymentService {
             throw new DuplicatePaymentForTripException(request.getTripId());
         }
 
+        // A cancellation may have been consumed before this request arrived. The
+        // guard is the authority: without this check the payment would be created
+        // and could later be authorized, charging a ride that never happened.
+        requireNotCancelled(request.getTripId());
+
         Payment payment = Payment.create(UUID.randomUUID(),
                 request.getTripId(), request.getRiderId(), request.getDriverId(),
                 request.getAmount(), request.getCurrency(), Instant.now(clock));
@@ -126,6 +150,7 @@ public class PaymentService {
 
     public OperationResult authorize(UUID paymentId, String paymentMethodToken, String idempotencyKey) {
         Payment snapshot = requirePayment(paymentId);
+        requireNotCancelled(snapshot.getTripId());
         if (snapshot.getStatus() != PaymentStatus.CREATED) {
             throw new InvalidPaymentStateException(paymentId, snapshot.getStatus(), PaymentStatus.AUTHORIZED);
         }
@@ -137,6 +162,7 @@ public class PaymentService {
                 paymentMethodToken, snapshot.getAmount(), snapshot.getCurrency());
 
         if (result.getOutcome() == GatewayOutcome.UNKNOWN) {
+            metrics.authorizationFailed();
             throw new GatewayUnavailableException(
                     "The payment provider did not confirm the authorization; the payment is unchanged and retrying is safe");
         }
@@ -160,6 +186,7 @@ public class PaymentService {
                 payment.authorize(paymentMethodToken, result.getProviderReference(), Instant.now(clock));
                 String body = json(new PaymentResponse(payment));
                 idempotency.complete(idempotencyKey, paymentId, 200, body);
+                metrics.authorizationSucceeded();
                 return OperationResult.fresh(200, body, paymentId);
             }
 
@@ -167,6 +194,7 @@ public class PaymentService {
             String body = errorWriter.json(HttpStatus.PAYMENT_REQUIRED, "PAYMENT_DECLINED",
                     "The payment provider declined the authorization");
             idempotency.complete(idempotencyKey, paymentId, 402, body);
+            metrics.authorizationFailed();
             return OperationResult.fresh(402, body, paymentId);
         });
     }
@@ -185,6 +213,7 @@ public class PaymentService {
                 snapshot.getPaymentMethodToken(), snapshot.getAmount(), snapshot.getCurrency());
 
         if (result.getOutcome() == GatewayOutcome.UNKNOWN) {
+            metrics.captureFailed();
             throw new GatewayUnavailableException(
                     "The payment provider did not confirm the capture; retrying with the same key is safe");
         }
@@ -205,6 +234,7 @@ public class PaymentService {
                 payment.capture(Instant.now(clock));
                 String body = json(new PaymentResponse(payment));
                 idempotency.complete(idempotencyKey, paymentId, 200, body);
+                metrics.captureSucceeded();
                 return OperationResult.fresh(200, body, paymentId);
             }
 
@@ -212,6 +242,7 @@ public class PaymentService {
             String body = errorWriter.json(HttpStatus.PAYMENT_REQUIRED, "CAPTURE_FAILED",
                     "The payment provider failed to capture the authorized amount");
             idempotency.complete(idempotencyKey, paymentId, 402, body);
+            metrics.captureFailed();
             return OperationResult.fresh(402, body, paymentId);
         });
     }
@@ -229,6 +260,7 @@ public class PaymentService {
                 RequestFingerprint.operationReference(paymentId, "VOID"));
 
         if (result.getOutcome() == GatewayOutcome.UNKNOWN) {
+            metrics.voidFailed();
             throw new GatewayUnavailableException(
                     "The payment provider did not confirm the void; retrying with the same key is safe");
         }
@@ -246,6 +278,7 @@ public class PaymentService {
             payment.voidAuthorization(Instant.now(clock));
             String body = json(new PaymentResponse(payment));
             idempotency.complete(idempotencyKey, paymentId, 200, body);
+            metrics.voidSucceeded();
             return OperationResult.fresh(200, body, paymentId);
         });
     }

@@ -9,6 +9,13 @@ spring:
   application:
     name: trip-service
 
+  task:
+    scheduling:
+      pool:
+        # Long-poll receives and the publisher must not share one thread:
+        # a 10 s receive would otherwise delay publishing by up to 10 s.
+        size: 4
+
   datasource:
     # Every connection detail comes from the environment; application.yml only
     # supplies local-development defaults. Nothing is hardcoded in source.
@@ -57,12 +64,24 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        # Only what is needed. health/info are open; metrics and prometheus are
+        # behind the management token (see ManagementAccessFilter). No env,
+        # beans, threaddump or shutdown endpoint is ever exposed.
+        include: health,info,metrics,prometheus
   endpoint:
     health:
       show-details: never
       probes:
         enabled: true
+      group:
+        # Liveness asks "is this process able to keep running?" — nothing about
+        # the database or the broker, so a dependency outage never restarts a
+        # perfectly healthy JVM.
+        liveness:
+          include: livenessState
+        # Readiness asks "can this instance serve traffic and process events?".
+        readiness:
+          include: readinessState,db,messaging
   info:
     env:
       enabled: true
@@ -76,6 +95,34 @@ info:
 # Fare model. Tune per market without touching code:
 #   amount = max(minimum-fare, base-fare + per-kilometer*km + per-minute*min)
 raahi:
+  management:
+    # Guards /actuator/metrics and /actuator/prometheus. Prometheus sends this
+    # value as a bearer token; it is a local-development default, overridable
+    # through the environment in any real deployment.
+    token: ${RAAHI_MANAGEMENT_TOKEN:raahi-local-management-token}
+  observability:
+    # Async probe, not a scrape-time call: see QueueDepthMetrics.
+    queue-depth-refresh-ms: ${RAAHI_QUEUE_DEPTH_REFRESH_MS:15000}
+    queue-depth-initial-delay-ms: ${RAAHI_QUEUE_DEPTH_INITIAL_DELAY_MS:5000}
+  messaging:
+    # Shared event secret. No default: the service refuses to start without it,
+    # so a deployment cannot silently sign events with an empty key.
+    hmac-secret: ${RAAHI_EVENT_HMAC_SECRET:}
+    sqs-endpoint: ${RAAHI_SQS_ENDPOINT:http://localhost:9324}
+    dispatch-queue: ${RAAHI_DISPATCH_QUEUE:raahi-dispatch-commands}
+    trip-queue: ${RAAHI_TRIP_QUEUE:raahi-trip-events}
+    # TripCompleted goes here; Payment consumes it.
+    payment-queue: ${RAAHI_PAYMENT_QUEUE:raahi-payment-commands}
+    enabled: ${RAAHI_MESSAGING_ENABLED:true}
+    publisher-delay-ms: ${RAAHI_OUTBOX_PUBLISHER_DELAY_MS:500}
+    # Bound on how many 20-row pages one scheduled tick drains. A backlog drains
+    # at batch-size x this value per tick instead of one page per tick.
+    publisher-max-batches-per-tick: ${RAAHI_PUBLISHER_MAX_BATCHES:10}
+    consumer-delay-ms: ${RAAHI_CONSUMER_DELAY_MS:500}
+    # The first scheduled tick is immediate by default; the integration suites set
+    # these far out so only their explicit poll()/publish calls run.
+    publisher-initial-delay-ms: ${RAAHI_PUBLISHER_INITIAL_DELAY_MS:0}
+    consumer-initial-delay-ms: ${RAAHI_CONSUMER_INITIAL_DELAY_MS:0}
   fare:
     base-fare: ${FARE_BASE_FARE:2.00}
     per-kilometer: ${FARE_PER_KILOMETER:0.75}

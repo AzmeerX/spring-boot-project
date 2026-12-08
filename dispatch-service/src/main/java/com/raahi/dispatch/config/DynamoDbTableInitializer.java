@@ -63,15 +63,28 @@ public class DynamoDbTableInitializer implements ApplicationRunner {
         String drivers = properties.getDynamoDb().getDriversTable();
         String assignments = properties.getDynamoDb().getAssignmentsTable();
 
+        String outbox = properties.getDynamoDb().getOutboxTable();
+        String inbox = properties.getDynamoDb().getInboxTable();
+        String cancellations = properties.getDynamoDb().getCancellationsTable();
+        String incidents = properties.getDynamoDb().getIncidentsTable();
+
         createDriversTable(drivers);
-        createAssignmentsTable(assignments);
+        createTripKeyedTable(assignments);
+        createEventTable(outbox);
+        createEventTable(inbox);
+        createTripKeyedTable(cancellations);
+        createTripKeyedTable(incidents);
 
         Duration timeout = properties.getDynamoDb().getTableReadyTimeout();
         awaitReady(drivers, timeout);
         awaitReady(assignments, timeout);
+        awaitReady(outbox, timeout);
+        awaitReady(inbox, timeout);
+        awaitReady(cancellations, timeout);
+        awaitReady(incidents, timeout);
 
-        log.info("DynamoDB ready: drivers={} (index {}), assignments={}",
-                drivers, AVAILABILITY_INDEX, assignments);
+        log.info("DynamoDB ready: drivers={} (index {}), assignments={}, outbox={}, inbox={}, cancellations={}, incidents={}",
+                drivers, AVAILABILITY_INDEX, assignments, outbox, inbox, cancellations, incidents);
     }
 
     private void createDriversTable(String tableName) {
@@ -108,7 +121,26 @@ public class DynamoDbTableInitializer implements ApplicationRunner {
         }
     }
 
-    private void createAssignmentsTable(String tableName) {
+    /** Outbox and inbox: one item per event, keyed by eventId. */
+    private void createEventTable(String tableName) {
+        try {
+            client.createTable(CreateTableRequest.builder()
+                    .tableName(tableName)
+                    .billingMode(BillingMode.PAY_PER_REQUEST)
+                    .attributeDefinitions(attribute("eventId"))
+                    .keySchema(KeySchemaElement.builder()
+                            .attributeName("eventId")
+                            .keyType(KeyType.HASH)
+                            .build())
+                    .build());
+            log.info("Created DynamoDB table {}", tableName);
+        } catch (ResourceInUseException alreadyExists) {
+            log.info("DynamoDB table {} already exists", tableName);
+        }
+    }
+
+    /** A table keyed by tripId: assignments, and the cancellation tombstone. */
+    private void createTripKeyedTable(String tableName) {
         try {
             client.createTable(CreateTableRequest.builder()
                     .tableName(tableName)

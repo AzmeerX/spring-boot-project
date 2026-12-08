@@ -26,8 +26,24 @@ import java.util.UUID;
  * test-scoped ones configured by the compose profile, so a test run never
  * touches a running service's data, and each test starts from empty tables.</p>
  */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        // Non-messaging dispatch suites: keep the relay and consumer from firing in
+        // a cached context and touching the queues the messaging test owns.
+        "raahi.messaging.relay-delay-ms=3600000",
+        "raahi.messaging.consumer-delay-ms=3600000",
+        "raahi.messaging.relay-initial-delay-ms=3600000",
+        "raahi.messaging.consumer-initial-delay-ms=3600000",
+        // Internal endpoints are authenticated in production; this suite holds the
+        // same secret and signs every request it sends.
+        "raahi.internal-auth.secret=" + AbstractDispatchIT.TEST_INTERNAL_SECRET})
 abstract class AbstractDispatchIT {
+
+    /** Matches the secret configured above; long enough to pass the length guard. */
+    static final String TEST_INTERNAL_SECRET =
+            "dispatch-integration-test-signing-secret-01";
+
+    private final com.raahi.dispatch.auth.InternalRequestSigner requestSigner =
+            new com.raahi.dispatch.auth.InternalRequestSigner(TEST_INTERNAL_SECRET);
 
     @Autowired
     protected TestRestTemplate rest;
@@ -43,29 +59,73 @@ abstract class AbstractDispatchIT {
 
     @BeforeEach
     void resetTables() {
+        // Installed once: every request this suite sends is signed the way a real
+        // caller must be, so no test can rely on an unauthenticated path.
+        if (rest.getRestTemplate().getInterceptors().isEmpty()) {
+            // setInterceptors, not getInterceptors().add(...): RestTemplate only
+            // rebuilds its request factory inside the setter, so mutating the
+            // returned list silently disables every interceptor.
+            java.util.List<org.springframework.http.client.ClientHttpRequestInterceptor> chain =
+                    new java.util.ArrayList<>();
+            chain.add(new InternalSigningInterceptor(TEST_INTERNAL_SECRET));
+            rest.getRestTemplate().setInterceptors(chain);
+        }
         DynamoDbTestSupport.clearTable(dynamoDbClient,
                 properties.getDynamoDb().getDriversTable(), "driverId");
         DynamoDbTestSupport.clearTable(dynamoDbClient,
                 properties.getDynamoDb().getAssignmentsTable(), "tripId");
+        DynamoDbTestSupport.clearTable(dynamoDbClient,
+                properties.getDynamoDb().getOutboxTable(), "eventId");
+        DynamoDbTestSupport.clearTable(dynamoDbClient,
+                properties.getDynamoDb().getInboxTable(), "eventId");
+        DynamoDbTestSupport.clearTable(dynamoDbClient,
+                properties.getDynamoDb().getCancellationsTable(), "tripId");
+        DynamoDbTestSupport.clearTable(dynamoDbClient,
+                properties.getDynamoDb().getIncidentsTable(), "tripId");
     }
 
     // ------------------------------------------------------------------ HTTP
 
-    protected ResponseEntity<JsonNode> post(String path, Object body) {
+    /**
+     * Signs the request as a real caller must.
+     *
+     * <p>Done per call rather than through a RestTemplate interceptor: the body
+     * that is signed and the body that is sent have to be the same bytes, and this
+     * makes that explicit at the call site instead of depending on how the client
+     * serialises internally.</p>
+     */
+    protected HttpHeaders internalHeaders(String method, String path, String body) {
+        long timestamp = java.time.Instant.now().getEpochSecond();
+        String nonce = UUID.randomUUID().toString();
+        byte[] bytes = body == null ? new byte[0]
+                : body.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        String signature = requestSigner.sign(method, path, timestamp, nonce, bytes);
+
         HttpHeaders headers = new HttpHeaders();
+        headers.set(com.raahi.dispatch.auth.InternalRequestSigner.HEADER_TIMESTAMP,
+                Long.toString(timestamp));
+        headers.set(com.raahi.dispatch.auth.InternalRequestSigner.HEADER_NONCE, nonce);
+        headers.set(com.raahi.dispatch.auth.InternalRequestSigner.HEADER_SIGNATURE, signature);
+        return headers;
+    }
+
+    protected ResponseEntity<JsonNode> post(String path, Object body) {
+        String payload = body == null ? null : json(body);
+        HttpHeaders headers = internalHeaders("POST", path, payload);
         headers.setContentType(MediaType.APPLICATION_JSON);
-        return rest.exchange(path, HttpMethod.POST,
-                new HttpEntity<>(body == null ? null : json(body), headers), JsonNode.class);
+        return rest.exchange(path, HttpMethod.POST, new HttpEntity<>(payload, headers), JsonNode.class);
     }
 
     protected ResponseEntity<JsonNode> put(String path, Object body) {
-        HttpHeaders headers = new HttpHeaders();
+        String payload = json(body);
+        HttpHeaders headers = internalHeaders("PUT", path, payload);
         headers.setContentType(MediaType.APPLICATION_JSON);
-        return rest.exchange(path, HttpMethod.PUT, new HttpEntity<>(json(body), headers), JsonNode.class);
+        return rest.exchange(path, HttpMethod.PUT, new HttpEntity<>(payload, headers), JsonNode.class);
     }
 
     protected ResponseEntity<JsonNode> get(String path) {
-        return rest.getForEntity(path, JsonNode.class);
+        return rest.exchange(path, HttpMethod.GET,
+                new HttpEntity<>(internalHeaders("GET", path, null)), JsonNode.class);
     }
 
     protected String json(Object body) {

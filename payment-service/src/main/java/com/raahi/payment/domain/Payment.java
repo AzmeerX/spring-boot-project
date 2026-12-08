@@ -75,6 +75,12 @@ public class Payment {
     @Column(name = "authorized_at")
     private Instant authorizedAt;
 
+    @Column(name = "provider_capture_reference", length = 120)
+    private String providerCaptureReference;
+
+    @Column(name = "capture_journal_id")
+    private UUID captureJournalId;
+
     @Column(name = "captured_at")
     private Instant capturedAt;
 
@@ -151,9 +157,23 @@ public class Payment {
 
     /** Captures the full authorized amount. */
     public void capture(Instant now) {
+        capture(null, null, now);
+    }
+
+    /**
+     * Captures the authorized amount, recording the provider reference and the
+     * ledger journal that booked it.
+     *
+     * <p>The provider reference is the idempotency key at the provider boundary;
+     * the journal id is what makes "exactly one capture journal" checkable after
+     * the fact rather than only enforced at insert time.</p>
+     */
+    public void capture(String providerCaptureReference, UUID captureJournalId, Instant now) {
         transition(PaymentStatus.CAPTURED, now);
         this.capturedAmount = this.amount;
         this.capturedAt = now;
+        this.providerCaptureReference = providerCaptureReference;
+        this.captureJournalId = captureJournalId;
     }
 
     /** Releases an authorization without moving money. */
@@ -291,6 +311,14 @@ public class Payment {
 
     public Instant getCapturedAt() {
         return capturedAt;
+    }
+
+    public String getProviderCaptureReference() {
+        return providerCaptureReference;
+    }
+
+    public UUID getCaptureJournalId() {
+        return captureJournalId;
     }
 
     public Instant getVoidedAt() {

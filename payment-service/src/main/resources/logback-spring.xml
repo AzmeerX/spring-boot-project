@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Structured logging for every service: one JSON object per line on stdout.
+
+  Console, not a file appender: Docker already collects stdout, and rotating files
+  inside a container loses them when the container is replaced.
+
+  The layout is chosen over a pattern because a pattern cannot escape a message
+  containing a quote or a newline — it would emit invalid JSON exactly when
+  something interesting (a stack trace, a payload fragment) was logged.
+-->
+<configuration>
+    <springProperty scope="context" name="serviceName" source="spring.application.name"
+                    defaultValue="payment-service"/>
+
+    <appender name="JSON" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder class="ch.qos.logback.core.encoder.LayoutWrappingEncoder">
+            <layout class="com.raahi.payment.logging.JsonLogLayout">
+                <serviceName>${serviceName}</serviceName>
+            </layout>
+        </encoder>
+    </appender>
+
+    <springProfile name="text-logs">
+        <appender name="TEXT" class="ch.qos.logback.core.ConsoleAppender">
+            <encoder>
+                <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%thread] %logger{36} correlation=%X{correlationId:-} event=%X{eventId:-} outcome=%X{outcome:-} - %msg%n</pattern>
+            </encoder>
+        </appender>
+    </springProfile>
+
+    <!-- Third-party noise: keep WARN so the interesting lines stay visible. -->
+    <logger name="software.amazon.awssdk" level="WARN"/>
+    <logger name="com.zaxxer.hikari" level="WARN"/>
+    <logger name="org.hibernate" level="WARN"/>
+
+    <springProfile name="text-logs">
+        <root level="INFO">
+            <appender-ref ref="TEXT"/>
+        </root>
+    </springProfile>
+    <springProfile name="!text-logs">
+        <root level="INFO">
+            <appender-ref ref="JSON"/>
+        </root>
+    </springProfile>
+</configuration>

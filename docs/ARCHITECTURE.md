@@ -686,3 +686,568 @@ table; the service and the controller contain no `if` on status. Illegal moves
 are 409; a provider decline is 402 with a committed `FAILED` state; an unknown
 provider outcome is 502 with the state untouched, because guessing would be
 worse than asking the client to retry.
+
+---
+
+## 13. Trip → Dispatch messaging (M4.1)
+
+The first asynchronous workflow. Trip creation and driver assignment are two
+transactions in two services, connected by two SQS queues on ElasticMQ. No
+service reads the other's storage and no synchronous HTTP call is involved.
+
+### 13.1 The flow
+
+```
+POST /api/v1/trips
+  └─ one PostgreSQL transaction: trips row + trip_outbox row (TripRequested)
+       └─ outbox publisher (scheduled) ──> raahi-dispatch-commands
+             └─ Dispatch consumer: verify HMAC, validate, inbox check
+                  └─ one DynamoDB transaction:
+                       driver -> RESERVED, assignment, dispatch-inbox, dispatch-outbox
+                          └─ relay (scheduled) ──> raahi-trip-events (DriverAssigned)
+                                └─ Trip consumer: verify, inbox, trip -> DRIVER_ASSIGNED
+```
+
+`DispatchUnavailable` takes the same return path when no candidate can be
+reserved; the trip stays `REQUESTED` with `dispatchStatus=UNAVAILABLE`, so a
+later attempt can be started without pretending the ride was assigned.
+
+### 13.2 Outbox
+
+**Trip (PostgreSQL).** `trip_outbox` is written in the same transaction as the
+trip. The publisher claims work with
+`UPDATE … WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED) RETURNING …`, which
+moves `next_attempt_at` forward by a lease. The row is invisible to other
+publishers for the lease, no lock is held over the network call, and a process
+that dies mid-send lets the lease expire: the stored envelope is retried with
+the same `eventId`. Failed sends get exponential backoff (0.5 s doubling, capped
+at 30 s) and a bounded attempt count is visible in the row.
+
+**Dispatch (DynamoDB).** The outbox item is part of the assignment transaction,
+so an assignment cannot exist without its `DriverAssigned` record, and an inbox
+record cannot be acknowledged without the assignment. The relay claims a row by
+a conditional update on `nextAttemptAt` (optimistic lease), sends, then marks
+`PUBLISHED`. Two relays cannot claim the same row; a crashed relay's row becomes
+eligible when the lease expires.
+
+### 13.3 Inbox
+
+**Trip (PostgreSQL).** `trip_inbox` has `event_id` as primary key and
+`(aggregate_id, aggregate_version)` unique. Both constraints are resolved with
+`ON CONFLICT DO NOTHING` inside the same transaction as the state change, so the
+same message twice, or a stale version of the same state, applies once.
+
+**Dispatch (DynamoDB).** The inbox item is written inside the assignment
+transaction with `attribute_not_exists(eventId)`. A redelivered command cannot
+reserve a second driver because the condition cancels the whole transaction,
+which is reported as `DUPLICATE_EVENT` and acknowledged.
+
+### 13.4 Delivery, crashes and ordering
+
+At-least-once, as documented in `docs/EVENT_CONTRACTS.md`. The two crash windows
+this design accepts are:
+
+* **Publisher:** `SendMessage` succeeded, process died before `PUBLISHED`, the
+  row is published again with the same `eventId`. Consumers deduplicate.
+* **Consumer:** the transaction committed, process died before `DeleteMessage`;
+  the message is redelivered and the inbox makes it a no-op.
+
+Ordering is enforced per aggregate: a consumer that has applied version *n*
+cannot apply an older version because of the unique constraint, and an event
+that contradicts the lifecycle is rejected by the domain (and retried, then
+dead-lettered) rather than silently ignored. Version gaps are not possible in
+M4.1 because consumed events are all version 2; an unknown or unsupported
+version is a validation failure, never an acknowledgement.
+
+### 13.5 Signing
+
+Envelopes are signed with HMAC-SHA256 over a canonical string (sorted-key JSON
+payload plus fixed metadata fields, unit-separated). Both services implement the
+codec independently — no shared module — and both assert the same published test
+vector, so a divergence in canonicalisation fails a test rather than producing
+messages the other side silently rejects. The secret comes from
+`RAAHI_EVENT_HMAC_SECRET`, must be at least 32 characters, and the service
+refuses to start without it; the local value in `.env.example` is explicitly a
+development placeholder.
+
+### 13.6 Failure taxonomy
+
+| Situation | Handling |
+|---|---|
+| Bad signature / malformed JSON / unknown type / bad payload | not acknowledged; retried; DLQ after the queue's receive limit |
+| Duplicate event id | acknowledged, no state change |
+| Trip already assigned (different event id) | inbox recorded, acknowledged |
+| No driver available | `DispatchUnavailable` recorded atomically with the inbox, acknowledged |
+| DynamoDB conditional conflict on the driver | next candidate, then `DispatchUnavailable` |
+| Unexpected outbox conflict | hard failure, not retried as "driver taken" |
+| Unknown trip on the Trip side | not acknowledged; retried; DLQ |
+
+### 13.7 Queues
+
+`raahi-dispatch-commands` (Trip → Dispatch) and `raahi-trip-events`
+(Dispatch → Trip), each with a DLQ at `maxReceiveCount=5`. The test runners use
+`*-test` queues with the same shape (DLQ at 2) so a test run cannot steal or leak
+messages from the running services.
+
+### 13.8 Verified against real infrastructure
+
+No mocked broker, database or queue in these tests. Each row was executed against
+PostgreSQL 16, DynamoDB Local and ElasticMQ in Compose.
+
+| Scenario | Test |
+|---|---|
+| Trip + outbox commit together; a rollback leaves neither | `TripOutboxIT` A |
+| Publish reaches the dispatch queue and marks the row | `TripOutboxIT` B |
+| Publisher crash after send → same bytes, same `eventId` resent | `TripOutboxIT` C |
+| Four concurrent publishers publish each event once | `TripOutboxIT` K |
+| Driver + assignment + inbox + outbox are one transaction | `DispatchEventConsumerIT` D/E |
+| `DispatchUnavailable` recorded atomically | `DispatchEventConsumerIT` F |
+| Duplicate command reserves one driver | `DispatchEventConsumerIT` D |
+| Duplicate `DriverAssigned` applies once | `TripEventConsumerIT` J |
+| Stale and contradicting aggregate versions | `TripEventConsumerIT` H |
+| Consumer crash before commit leaves no trace; redelivery applies | `TripEventConsumerIT` L |
+| Consumer crash after commit, before `DeleteMessage` | `TripEventConsumerIT` L, `DispatchEventConsumerIT` L |
+| Invalid HMAC never acknowledged | `TripEventConsumerIT`, `DispatchEventConsumerIT` I |
+| Malformed payload / unknown schema never acknowledged | `TripEventConsumerIT` I |
+| Repeatedly failing message parked in the DLQ byte-for-byte, redrive works | `TripEventConsumerIT` I |
+| HTTP → SQS → DynamoDB → SQS → HTTP | `M4EndToEndIT` L |
+
+Synchronisation is explicit: bounded polling with deadlines, `ChangeMessage-
+Visibility`/purge where the broker state matters, and real transactions. No
+assertion depends on a fixed sleep.
+
+**ElasticMQ limitation.** ElasticMQ implements the dead-letter *policy*
+(`maxReceiveCount` → `<queue>-dlq`) but has no redrive API — the AWS
+`StartMessageMoveTask`/console redrive has no local equivalent. The redrive test
+therefore performs the operator action explicitly: it reads the dead message,
+verifies the body byte-for-byte, re-sends the corrected event and deletes the DLQ
+entry. What cannot be exercised locally is the broker-side bulk move itself.
+
+## 14. Trip → Payment messaging (M4.2)
+
+Completes the ride: the driver finishes, Dispatch says so, Trip completes the
+trip, and Payment captures the authorization it already holds. Same three pieces
+as §13 — signed envelope, transactional outbox, durable inbox — applied one hop
+further.
+
+### 14.1 The extra hops
+
+```
+POST /internal/v1/dispatch/assignments/{tripId}/accept
+  └─ DynamoDB tx: driver ON_TRIP, assignment ACCEPTED, outbox AssignmentAccepted (v3)
+       └─ raahi-trip-events → Trip: DRIVER_ASSIGNED → DRIVER_ARRIVING → IN_PROGRESS
+
+POST .../complete
+  └─ DynamoDB tx: driver AVAILABLE, assignment COMPLETED, completedAt, revision+1,
+     outbox AssignmentCompleted (v4)
+       └─ raahi-trip-events → Trip: IN_PROGRESS → COMPLETED (completedAt)
+            └─ PostgreSQL tx: trips row + trip_inbox row + outbox TripCompleted (v5)
+                 └─ raahi-payment-commands → Payment: capture
+```
+
+### 14.2 Why the completion transaction is three records
+
+`applyTransition` writes the driver, the assignment and the outbox item in one
+`TransactWriteItems`. Adding a fourth writer (a separate "publish" step) would
+reintroduce exactly the gap M4.1 closed: a completed assignment with no event.
+The repository therefore takes an optional `OutboxMessage` and appends its `Put`
+to the same transaction; `null` means "this transition produces no event"
+(cancellation).
+
+### 14.3 Two legal steps from one acceptance event
+
+`TripStatus` has no shortcut from `DRIVER_ASSIGNED` to `IN_PROGRESS`. Rather than
+invent a Dispatch state machine that does not exist, `Trip.startTrip` applies
+`DRIVER_ASSIGNED → DRIVER_ARRIVING → IN_PROGRESS`, each validated by the same
+transition table. `DRIVER_ARRIVING` is therefore transient in M4.2 — a real
+"driver started the ride" action is M4.3 work.
+
+### 14.4 Capture: where the transaction stops
+
+The provider is called between two transactions, deliberately:
+
+1. read the payment (no lock) and verify it is AUTHORIZED for this trip/amount/currency;
+2. `gateway.capture(operationReference(paymentId, "CAPTURE"), …)` — outside any transaction;
+3. one transaction: lock the payment row, claim the inbox, re-check the status,
+   post the journal, move the payment to CAPTURED, complete the operation row;
+4. delete the SQS message.
+
+Crash between 2 and 3: the provider has the capture, the database has nothing;
+the retry presents the identical reference and the provider replays its approval,
+so exactly one capture is booked. Crash between 3 and 4: the inbox already holds
+the event id, so the redelivery is a no-op. Two concurrent deliveries: both call
+the provider with the same reference, the row lock serialises them, and the loser
+finds the claimed inbox or a CAPTURED payment.
+
+Exactly-once **financial effect** is the guarantee. Exactly-once delivery is not
+claimed anywhere.
+
+### 14.5 Verified against real infrastructure
+
+| Scenario | Test |
+|---|---|
+| Completion writes exactly one event in the lifecycle transaction | `AssignmentCompletionEventIT.completionEmitsOneEvent` |
+| Acceptance emits once; repeating emits nothing | `AssignmentCompletionEventIT.acceptanceEmitsOneEventAndIsIdempotent` |
+| An illegal completion emits no event | `AssignmentCompletionEventIT.illegalCompletionEmitsNoEvent` |
+| Trip consumes acceptance → IN_PROGRESS | `TripEventConsumerIT.assignmentAcceptedStartsTheRide` |
+| TripCompleted atomic with trip completion + inbox | `TripEventConsumerIT.assignmentCompletedCompletesTripAndEnqueuesPaymentEvent` |
+| Out-of-order completion rejected, not applied | `TripEventConsumerIT.completionBeforeStartIsRejected` |
+| Payment consumes TripCompleted and captures | `PaymentCaptureIT.consumesTripCompletedAndCaptures` |
+| Non-AUTHORIZED payment never captured | `PaymentCaptureIT.doesNotCapturePaymentInInvalidState` |
+| Duplicate TripCompleted → one capture | `PaymentCaptureIT.duplicateDeliveryDoesNotCaptureTwice` |
+| Provider succeeded, app crashed before commit, retry recovers | `PaymentCaptureIT.gatewaySucceededButCommitCrashedThenRecovers` |
+| Commit then crash before delete → harmless redelivery | `PaymentCaptureIT.commitBeforeDeleteIsAbsorbedOnRedelivery` |
+| Two concurrent deliveries → one capture, one journal | `PaymentCaptureIT.concurrentDeliveriesCaptureOnce` |
+| Invalid HMAC rejected | `PaymentCaptureIT.invalidSignatureIsRejected` |
+| Unauthorized payment leaves the event on the queue | `PaymentCaptureIT.unauthorizedPaymentLeavesEventOnQueue` |
+| Full ride, HTTP only, capture never called | `M4_2EndToEndIT.fullRideToCapturedPayment` |
+
+---
+
+## 15. Cancellation and compensation (M4.3)
+
+Cancellation is the only flow that travels backwards through all three services,
+and it can arrive at any point in a ride's life. The rule is therefore not
+"cancel the trip" but "record precisely what this cancellation could and could
+not undo" — and no message is acknowledged until that record is durable.
+
+### 15.1 One event, two compensations
+
+The Trip Service writes `TripCancelled` (schema v6) into `trip_outbox` inside the
+same transaction that moves the trip to `CANCELLED`. The publisher fans it out to
+`raahi-dispatch-commands` and `raahi-payment-commands`. Neither consumer knows
+about the other, and neither is called synchronously.
+
+### 15.2 Dispatch: tombstone before reservation
+
+`TripRequested` and `TripCancelled` share a queue, so they can arrive in either
+order. The tombstone table `raahi-dispatch-cancellations` (key `tripId`) is what
+makes ordering irrelevant:
+
+* cancellation with no assignment → tombstone + inbox in one `TransactWriteItems`;
+* a later `TripRequested` reads the tombstone first and returns `CANCELLED`
+  without touching a driver;
+* cancellation of an `ASSIGNED` reservation → driver update (revision-guarded),
+  assignment update and inbox put in one transaction;
+* `ACCEPTED` assignment → conflict recorded, driver untouched.
+
+The availability index needs no separate write: the driver update already
+recomputes `availabilityKey`, so releasing the driver restores its place in the
+geospatial index by construction. A second write could leave a driver
+`AVAILABLE` but undiscoverable.
+
+### 15.3 Payment: guard before money
+
+`payment_trip_cancellations` (Flyway V3, key `trip_id`) answers two questions the
+event inbox cannot: *may a payment exist for this trip* and *may this
+authorization proceed*. Both HTTP paths (`POST /payments`, `POST
+/payments/{id}/authorize`) consult it and answer `409 TRIP_CANCELLED`.
+
+| Payment state | Cancellation does | Outcome |
+|---|---|---|
+| none | writes the guard | `NO_PAYMENT` |
+| `CREATED` | → `FAILED` | `PAYMENT_FAILED` |
+| `AUTHORIZED` | provider void, then → `VOIDED` | `VOIDED` |
+| `VOIDED` / `FAILED` / `REFUNDED` | nothing | recorded |
+| `CAPTURED` / `PARTIALLY_REFUNDED` | nothing reversed | `CONFLICT_CAPTURED` |
+
+`CREATED → FAILED` is deliberate: the state machine has no `CREATED → VOIDED`
+edge, because an unauthorized payment has no authorization to void.
+
+### 15.4 The window that remains by design
+
+Propagation is asynchronous, so a payment can be *created* in the milliseconds
+between the trip being cancelled and the guard being written. That window is
+closed for money, not for rows: the cancellation consumer fails or voids whatever
+payment it finds, and authorization is refused once the guard lands. No flow can
+end with money moved for a cancelled trip, which is the guarantee that matters.
+`M4_3EndToEndIT.cancellationBeforeAssignment` asserts exactly that, on either
+side of the race.
+
+### 15.5 Verified against real infrastructure
+
+| Scenario | Test |
+|---|---|
+| cancellation before the payment exists | `PaymentCancellationIT.cancellationBeforePaymentIsPersisted` |
+| creation and authorization blocked | `PaymentCancellationIT.guardBlocksCreateAndAuthorize`, `guardBlocksAuthorization` |
+| `CREATED → FAILED`, no ledger entries | `PaymentCancellationIT.createdPaymentFails` |
+| `AUTHORIZED → VOIDED` exactly once | `PaymentCancellationIT.authorizedPaymentIsVoidedOnce` |
+| captured → conflict, no reversal | `PaymentCancellationIT.capturedPaymentProducesConflict` |
+| tampered signature writes no guard | `PaymentCancellationIT.invalidSignatureIsRejected` |
+| commit then lost acknowledgement | `PaymentCancellationIT.commitBeforeDeleteIsAbsorbedOnRedelivery` |
+| tombstone before `TripRequested` | `DispatchCancellationIT.cancellationBeforeRequestLeavesTombstone` |
+| release: driver, revision, index, inbox | `DispatchCancellationIT.assignedReservationIsReleased` |
+| cancellation wins the reservation race | `DispatchCancellationIT.cancellationWinsRace` |
+| `ACCEPTED` never released | `DispatchCancellationIT.acceptedAssignmentIsNotReleased` |
+| duplicate cancellation idempotent | `DispatchCancellationIT.duplicateCancellationIsIdempotent` |
+| full assigned-ride cancellation over HTTP | `M4_3EndToEndIT.assignedRideCancellation` |
+| cancelled-before-assignment cannot be paid | `M4_3EndToEndIT.cancellationBeforeAssignment` |
+
+---
+
+## 16. Internal request authentication (M4.4)
+
+The public API is open by design; `/internal/**` and `/ops/**` are not. Those
+endpoints move drivers and complete rides, so a caller has to prove it holds the
+shared signing secret on every request.
+
+### 16.1 What is signed
+
+```
+METHOD \n path?query \n timestamp \n nonce \n sha256hex(body)
+```
+
+Signed with HMAC-SHA256 and sent as `X-Raahi-Signature` alongside
+`X-Raahi-Timestamp` (epoch seconds) and `X-Raahi-Nonce` (one-time value).
+
+Every part that can change the meaning of a request is covered: the verb, the
+exact target, when it was made, a value used once, and the exact body bytes. A
+signature lifted from one endpoint cannot be replayed against another, and a body
+swapped in flight invalidates it. Signatures are compared with
+`MessageDigest.isEqual`, so a wrong value cannot be discovered byte by byte.
+
+### 16.2 Why 401 and 403 mean different things
+
+| Condition | Status | Code |
+|---|---|---|
+| headers missing | 401 | `MISSING_INTERNAL_SIGNATURE` |
+| signature does not match | 401 | `INVALID_INTERNAL_SIGNATURE` |
+| timestamp outside the window | 403 | `STALE_INTERNAL_REQUEST` |
+| nonce already used | 403 | `REPLAYED_INTERNAL_REQUEST` |
+
+401 says "you are not who you claim"; 403 says "this request is no longer
+valid". A caller can tell a clock problem from a key problem without reading
+logs.
+
+### 16.3 Fail-closed configuration
+
+`raahi.internal-auth.enabled` defaults to `true` and
+`raahi.internal-auth.secret` to empty; a `@PostConstruct` refuses to start when
+authentication is enabled with a secret shorter than 32 characters. The failure
+mode of a missing configuration is therefore "does not start", never "accepts
+anybody". The secret is read from `RAAHI_INTERNAL_AUTH_SECRET` and is never
+logged: rejections log the path, method, status and code only.
+
+### 16.4 Replay protection is per instance
+
+`ReplayCache` keeps nonces in a bounded, TTL'd map inside the process. With one
+instance that is sufficient. **With two or more instances behind a load
+balancer, a replay aimed at a different instance would pass** — the timestamp
+window (300 s by default) is the only remaining defence. Closing it properly
+means a shared store (the DynamoDB table the service already talks to, or the
+PostgreSQL instance) with the claim written before the request is served. That
+is deliberately deferred rather than faked with an in-memory "shared" cache.
+
+### 16.5 Bodies are re-served, not consumed
+
+The filter reads the body to hash it and then hands a wrapper downstream, so
+controllers still see the exact bytes. Reading without re-serving would break
+every POST on an internal endpoint in a way that looks like a binding bug.
+
+### 16.6 Callers
+
+* `InternalSigningInterceptor` in the dispatch suite and `InternalSigning` in the
+  trip E2E tests sign the same way the production filter verifies.
+* `scripts/smoke-test.sh` signs with OpenSSL from the same canonical string.
+* The E2E and smoke callers prove the implementation is not Java-specific: the
+  shell path exercises exactly the same bytes.
+
+---
+
+## 17. Operator tooling (M4.4B)
+
+`/ops/v1` turns the durable failure records of M4.3 into something a human can
+act on, without giving that human a way to rewrite history.
+
+### 17.1 Three rules
+
+1. **No financial rewrite.** No endpoint posts, edits or deletes a ledger entry.
+   A captured payment can only be marked `REFUND_REQUIRED`; moving money remains
+   the refund workflow's job, with its own journals and limits.
+2. **Attributable.** Every action writes `ops_audit` in the same transaction as
+   the change it describes, with the actor from `X-Raahi-Actor`.
+3. **Single owner per retry.** A conflict is claimed by one conditional UPDATE,
+   so an operator and the background worker cannot both call the provider.
+
+### 17.2 Reconciliation
+
+`PaymentOpsService.reconcile` is the one code path for both the HTTP endpoint and
+`PaymentReconciliationJob`. The claim:
+
+```sql
+UPDATE payment_trip_cancellations
+   SET reconcile_attempts = reconcile_attempts + 1, last_reconcile_at = ?
+ WHERE trip_id = ? AND resolution IS NULL AND reconcile_attempts < 3
+```
+
+Zero rows = not mine to do. Three attempts is the cap; after that a conflict
+waits for a human rather than being retried forever. The provider call happens
+outside any transaction and always uses the same reference, so a provider that
+already acted replays.
+
+`VOID_UNKNOWN` is deliberately absent from this loop: an unknown provider answer
+is not stored as an outcome, the message stays on the queue and SQS redelivery
+retries it. Treating "unknown" as "failed" would be the one unrecoverable error.
+
+### 17.3 DLQ replay
+
+Replay republishes the **exact bytes** from the DLQ, so event id, correlation id,
+schema version and signature survive by construction. Decoding verifies the HMAC
+first, so a tampered message cannot be pushed back in; it stays in the DLQ and is
+reported. A message id that was already replayed once is quarantined rather than
+cycled. The DLQ copy is deleted only after the publish succeeded, and the queue is
+taken from configuration — an operator cannot name an arbitrary queue.
+
+### 17.4 What is visible where
+
+| Question | Endpoint |
+|---|---|
+| Which payments are stuck? | `GET /ops/v1/payments/conflicts` |
+| Retry this one | `POST /ops/v1/payments/{id}/reconcile` |
+| The provider says otherwise | `POST /ops/v1/payments/{id}/resolution` |
+| Which cancellations hit an occupied driver? | `GET /ops/v1/dispatch/incidents` |
+| What died in the DLQ, and why? | `GET /ops/v1/messaging/dlq` |
+| Push it back | `POST /ops/v1/messaging/dlq/replay` |
+| Who did what? | `GET /ops/v1/audit` |
+
+
+---
+
+## 18. Observability (M4.4C)
+
+The goal is one ride traceable across three services without adding a tracing
+vendor. Correlation ids in envelopes plus structured logs answer the question
+"what happened to trip X, and in which service" with only the local stack.
+
+### 18.1 Correlation contract
+
+`CorrelationFilter` runs before authentication and is the only producer of
+request identity:
+
+1. `X-Correlation-ID` is accepted when it matches `^[A-Za-z0-9._-]{8,64}$`.
+2. Otherwise a UUID is generated. An invalid value is **replaced, not
+   rejected** — observability must not break a ride, and an attacker-controlled
+   string must not enter a log file or a label.
+3. The value goes into the MDC, is echoed on the response, and is removed in a
+   `finally` block.
+
+`X-Causation-ID` is separate and optional: it names the event or request that
+caused this one. `causationId` is therefore never generated — "no cause" is a
+real answer.
+
+Trip passes the request id into `TripRequested`; Dispatch copies it into
+`DriverAssigned` and sets `causationId` to the TripRequested event id; Trip's
+`AssignmentCompleted` handling copies it into `TripCompleted`; Payment's consumer
+restores it from the envelope before touching the payment. A duplicate delivery
+re-applies the same envelope, so redelivery does not create a second identity.
+
+### 18.2 Why the MDC is cleared twice
+
+Consumers clear before each message *and* in a `finally`. The first clear protects
+against a value leaked by something outside the loop; the second protects the
+thread pool from the message just handled. Both are cheap; one without the other
+leaves a path where a pooled thread logs under another ride's id.
+
+### 18.3 JSON logging
+
+`JsonLogLayout` is a whitelist: timestamp (UTC), level, service, logger, thread,
+correlationId, causationId, eventId, eventType, aggregateId, operation, outcome,
+message and exception class/message. It never enumerates headers, bodies or the
+environment, which is what makes "no secrets in logs" a property of the design
+rather than a review checklist. The layout escapes quotes, backslashes and
+control characters, so a stack trace or a payload fragment cannot break the
+one-object-per-line contract.
+
+The `text-logs` Spring profile swaps the appender for a human-readable pattern;
+the JSON appender remains the default because Docker output is consumed by tools.
+
+### 18.4 Metrics and cardinality
+
+Micrometer counters are registered once per bounded label set. Business ids are
+never labels: a trip id as a label would create a new time series per ride and
+make the scrape endpoint grow without bound. The ids stay in logs, where they are
+searched by value.
+
+Queue depth and payment backlog are refreshed by scheduled probes rather than
+evaluated during a scrape. A scrape-time callback would turn Prometheus's interval
+into broker or database load, and a failing callback would make the metrics
+endpoint itself unhealthy. A failed probe keeps the last value: reporting zero
+would read as "the backlog drained".
+
+HTTP metrics come from Boot's `http_server_requests_seconds_*`, whose `uri` label
+is the controller template (`/api/v1/trips/{tripId}`), not the concrete path.
+
+### 18.5 Health: alive versus ready
+
+| Group | Contents | Failure means |
+|---|---|---|
+| liveness | `livenessState` | the process cannot make progress; restart it |
+| readiness | `readinessState`, `db`, `messaging`, `dynamodb` | do not send traffic or expect event processing yet |
+
+Docker health checks use **liveness**. If they used the composite health, an
+ElasticMQ restart would mark three healthy containers unhealthy and, with a
+restart policy, produce a restart loop that fixes nothing. Readiness is the
+signal a load balancer or an orchestrator should use.
+
+The `messaging` indicator reports the last queue-depth probe and is `UP` before
+the first probe (`probed=false`), so start-up ordering does not flap.
+
+### 18.6 Management surface
+
+`/actuator/health` and `/actuator/info` are open for health checks.
+`/actuator/metrics` and `/actuator/prometheus` require a bearer token
+(`RAAHI_MANAGEMENT_TOKEN`, constant-time comparison). No `env`, `beans`,
+`heapdump`, `threaddump`, `configprops` or `shutdown` endpoint is exposed.
+Prometheus carries the token in its scrape configuration.
+
+### 18.7 Monitoring stack
+
+Prometheus and Grafana are an optional Compose profile. Prometheus scrapes the
+three services over the compose network; Grafana is provisioned from files
+(datasource + dashboard provider + dashboard JSON), so a fresh clone renders the
+dashboard with no account and no internet. The application containers have no
+dependency on either.
+
+
+---
+
+## 19. Performance and resilience (M4.5)
+
+Measured, not asserted. Eight k6 scenarios ran at 1/5/10/25 VUs against the real
+Compose stack; raw evidence is in `loadtest/results/`.
+
+### 19.1 Where the time goes
+
+Synchronous CRUD (trip create/read, payment create/authorize, cancel) scales to
+600–1200 req/s at 25 local VUs with p95 below 100 ms. Dispatch assignment and
+driver registration are DynamoDB-write-bound: p50 grows from ~20 ms to ~140–370 ms
+as concurrency rises, and one 25-VU stage produced an 11 s p99 while a 20k-message
+queue backlog existed.
+
+The asynchronous pipeline is the binding constraint. Each dispatch command costs
+an inbox read, a nearby search and a conditional transaction, settling at ~15–20
+events/s. A trip-creation burst therefore accumulates outbox rows and queue
+messages; the queue is the designed buffer, but its drain rate sets recovery time.
+
+### 19.2 The one change the measurements justified
+
+`OutboxPublisher` previously claimed one 20-row page per 500 ms tick. It now
+drains up to `publisher-max-batches-per-tick` pages, stopping on a short page.
+Publish throughput roughly doubled (40 → 80 events/s, limited by sequential SQS
+sends). Per-event logs moved to DEBUG with one batch summary at INFO, so a 76k-row
+backlog does not multiply log volume. A bounded multi-page poll was trialled in
+`DispatchEventConsumer` and removed: 15 events/s versus 20 events/s, because the
+consumer is limited by DynamoDB work per event, not by polling.
+
+### 19.3 Failure behaviour
+
+Service restarts recover in 9–47 s including JVM start. ElasticMQ and PostgreSQL
+outages leave the HTTP API alive (liveness) while readiness fails; outbox rows
+accumulate and drain once dependencies return, with no restart loop. DynamoDB
+restart reconnects within 9 s. Ledger triggers and unique constraints make a
+duplicate financial effect impossible even under redelivery.
+
+### 19.4 Not claimed
+
+No availability target, no production throughput, no multi-instance replay
+protection, and no explanation yet for two isolated ~120 s request outliers.

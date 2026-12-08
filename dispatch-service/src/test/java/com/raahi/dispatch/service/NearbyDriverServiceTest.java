@@ -39,13 +39,16 @@ class NearbyDriverServiceTest {
     @Mock
     private DriverRepository drivers;
 
+    @Mock
+    private com.raahi.dispatch.metrics.DispatchMetrics metrics;
+
     private DispatchProperties properties;
     private NearbyDriverService service;
 
     @BeforeEach
     void setUp() {
         properties = new DispatchProperties();
-        service = new NearbyDriverService(drivers, properties, Clock.fixed(NOW, ZoneOffset.UTC));
+        service = new NearbyDriverService(drivers, properties, Clock.fixed(NOW, ZoneOffset.UTC), metrics);
     }
 
     private Driver driverAt(String idSuffix, double latitude, double longitude, Instant locationAt,

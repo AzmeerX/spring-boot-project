@@ -1,0 +1,39 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  # One job per service. The paths are the Spring Boot Actuator Prometheus
+  # endpoint, which is why actuator was switched from health,info to include
+  # metrics,prometheus in this milestone.
+  #
+  # The management token is sent as a bearer credential: /actuator/metrics and
+  # /actuator/prometheus are not readable without it, while /actuator/health
+  # stays open for container health checks.
+  - job_name: trip-service
+    metrics_path: /actuator/prometheus
+    authorization:
+      type: Bearer
+      credentials: raahi-local-management-token
+    static_configs:
+      - targets: ["trip-service:8080"]
+
+  - job_name: dispatch-service
+    metrics_path: /actuator/prometheus
+    authorization:
+      type: Bearer
+      credentials: raahi-local-management-token
+    static_configs:
+      - targets: ["dispatch-service:8081"]
+
+  - job_name: payment-service
+    metrics_path: /actuator/prometheus
+    authorization:
+      type: Bearer
+      credentials: raahi-local-management-token
+    static_configs:
+      - targets: ["payment-service:8082"]
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

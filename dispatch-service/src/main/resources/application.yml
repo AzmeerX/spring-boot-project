@@ -9,6 +9,13 @@ spring:
   application:
     name: dispatch-service
 
+  task:
+    scheduling:
+      pool:
+        # Long-poll receives and the publisher must not share one thread:
+        # a 10 s receive would otherwise delay publishing by up to 10 s.
+        size: 4
+
   jackson:
     default-property-inclusion: non_null
     serialization:
@@ -23,12 +30,20 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        # health/info open; metrics and prometheus behind the management token.
+        include: health,info,metrics,prometheus
   endpoint:
     health:
       show-details: never
       probes:
         enabled: true
+      group:
+        # Liveness is the process only. DynamoDB/SQS outages belong to readiness:
+        # restarting the container would not create a table or a queue.
+        liveness:
+          include: livenessState
+        readiness:
+          include: readinessState,dynamodb,messaging
   info:
     env:
       enabled: true
@@ -40,6 +55,29 @@ info:
     milestone: M2
 
 raahi:
+  management:
+    token: ${RAAHI_MANAGEMENT_TOKEN:raahi-local-management-token}
+  observability:
+    queue-depth-refresh-ms: ${RAAHI_QUEUE_DEPTH_REFRESH_MS:15000}
+    queue-depth-initial-delay-ms: ${RAAHI_QUEUE_DEPTH_INITIAL_DELAY_MS:5000}
+  internal-auth:
+    # Service-to-service credentials for /internal/** and /ops/**. Enabling this
+    # without a secret fails startup on purpose; a service must never run able to
+    # accept requests from anybody.
+    enabled: ${RAAHI_INTERNAL_AUTH_ENABLED:true}
+    secret: ${RAAHI_INTERNAL_AUTH_SECRET:}
+    max-skew-seconds: ${RAAHI_INTERNAL_AUTH_MAX_SKEW:300}
+    nonce-ttl-seconds: ${RAAHI_INTERNAL_AUTH_NONCE_TTL:600}
+
+  messaging:
+    # Shared event secret; no default, so the service cannot start unsigned.
+    hmac-secret: ${RAAHI_EVENT_HMAC_SECRET:}
+    sqs-endpoint: ${RAAHI_SQS_ENDPOINT:http://localhost:9324}
+    dispatch-queue: ${RAAHI_DISPATCH_QUEUE:raahi-dispatch-commands}
+    trip-queue: ${RAAHI_TRIP_QUEUE:raahi-trip-events}
+    enabled: ${RAAHI_MESSAGING_ENABLED:true}
+    consumer-delay-ms: ${RAAHI_CONSUMER_DELAY_MS:500}
+    relay-delay-ms: ${RAAHI_OUTBOX_RELAY_DELAY_MS:500}
   dispatch:
     dynamodb:
       # Always a local endpoint. There is no code path that talks to real AWS.
@@ -49,6 +87,10 @@ raahi:
       secret-key: ${AWS_SECRET_ACCESS_KEY:local}
       drivers-table: ${DISPATCH_DRIVERS_TABLE:raahi-drivers}
       assignments-table: ${DISPATCH_ASSIGNMENTS_TABLE:raahi-assignments}
+      outbox-table: ${DISPATCH_OUTBOX_TABLE:raahi-dispatch-outbox}
+      inbox-table: ${DISPATCH_INBOX_TABLE:raahi-dispatch-inbox}
+      cancellations-table: ${DISPATCH_CANCELLATIONS_TABLE:raahi-dispatch-cancellations}
+      incidents-table: ${DISPATCH_INCIDENTS_TABLE:raahi-dispatch-incidents}
       table-ready-timeout: ${DISPATCH_TABLE_READY_TIMEOUT:60s}
     search:
       default-radius-km: ${DISPATCH_DEFAULT_RADIUS_KM:5}

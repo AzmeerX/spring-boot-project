@@ -5,10 +5,39 @@ import org.junit.jupiter.api.Test;
 import java.math.BigDecimal;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class LocalFakePaymentGatewayTest {
 
-    private final LocalFakePaymentGateway gateway = new LocalFakePaymentGateway();
+    private final LocalFakePaymentGateway gateway = new LocalFakePaymentGateway(true);
+
+    @Test
+    void failureInjectionIsRefusedUnlessExplicitlyEnabled() {
+        // The default configuration (and therefore any deployed service) must not be
+        // armable: without the flag the hook refuses rather than silently working.
+        LocalFakePaymentGateway production = new LocalFakePaymentGateway(false);
+
+        assertThatThrownBy(() -> production.armVoidDecline("pay-1-void"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Failure injection is disabled");
+        assertThatThrownBy(() -> production.armVoidUnknown("pay-1-void"))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void armedVoidDeclineAnswersTheSameWayEveryTime() {
+        LocalFakePaymentGateway armed = new LocalFakePaymentGateway(true);
+        armed.armVoidDecline("pay-2-void");
+
+        GatewayResult first = armed.voidAuthorization("pay-2-void");
+        GatewayResult second = armed.voidAuthorization("pay-2-void");
+
+        assertThat(first.isApproved()).isFalse();
+        assertThat(first.getFailureCode()).isEqualTo("VOID_DECLINED_BY_TEST");
+        assertThat(second.isApproved()).isFalse();
+        assertThat(second.getFailureCode()).isEqualTo("VOID_DECLINED_BY_TEST");
+        assertThat(armed.attempts("pay-2-void")).isEqualTo(2);
+    }
 
     @Test
     void approvesByDefaultAndReplaysTheSameTransaction() {

@@ -3,13 +3,18 @@ package com.raahi.dispatch.repository;
 import com.raahi.dispatch.config.DispatchProperties;
 import com.raahi.dispatch.domain.Assignment;
 import com.raahi.dispatch.domain.Driver;
+import com.raahi.dispatch.service.CancellationOutcome;
 import org.springframework.stereotype.Repository;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
 import software.amazon.awssdk.services.dynamodb.model.CancellationReason;
+import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
+import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
+import software.amazon.awssdk.services.dynamodb.model.ScanResponse;
 import software.amazon.awssdk.services.dynamodb.model.GetItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.GetItemResponse;
 import software.amazon.awssdk.services.dynamodb.model.Put;
+import software.amazon.awssdk.services.dynamodb.model.PutItemRequest;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItem;
 import software.amazon.awssdk.services.dynamodb.model.TransactWriteItemsRequest;
 import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledException;
@@ -50,11 +55,19 @@ public class DynamoDbAssignmentRepository implements AssignmentRepository {
     private final DynamoDbClient client;
     private final String assignmentsTable;
     private final String driversTable;
+    private final String outboxTable;
+    private final String inboxTable;
+    private final String cancellationsTable;
+    private final String incidentsTable;
 
     public DynamoDbAssignmentRepository(DynamoDbClient client, DispatchProperties properties) {
         this.client = client;
         this.assignmentsTable = properties.getDynamoDb().getAssignmentsTable();
         this.driversTable = properties.getDynamoDb().getDriversTable();
+        this.outboxTable = properties.getDynamoDb().getOutboxTable();
+        this.inboxTable = properties.getDynamoDb().getInboxTable();
+        this.cancellationsTable = properties.getDynamoDb().getCancellationsTable();
+        this.incidentsTable = properties.getDynamoDb().getIncidentsTable();
     }
 
     @Override
@@ -72,6 +85,14 @@ public class DynamoDbAssignmentRepository implements AssignmentRepository {
 
     @Override
     public ReservationOutcome tryReserve(Assignment assignment, Driver driver) {
+        return tryReserve(assignment, driver, null, null);
+    }
+
+    @Override
+    public ReservationOutcome tryReserve(Assignment assignment,
+                                         Driver driver,
+                                         String inboxEventId,
+                                         OutboxMessage outbox) {
         long expectedRevision = driver.getRevision();
         Map<String, AttributeValue> driverValues = new HashMap<>();
         driverValues.put(":reserved", string("RESERVED"));
@@ -102,17 +123,73 @@ public class DynamoDbAssignmentRepository implements AssignmentRepository {
                 .conditionExpression("attribute_not_exists(" + TRIP_ID + ")")
                 .build();
 
+        List<TransactWriteItem> items = new ArrayList<>();
+        items.add(TransactWriteItem.builder().update(reserveDriver).build());
+        items.add(TransactWriteItem.builder().put(createAssignment).build());
+        if (inboxEventId != null) {
+            items.add(MessagingItems.transactionItem(MessagingItems.inboxPut(
+                    inboxTable, inboxEventId, "TripRequested", java.time.Instant.now().toString())));
+        }
+        if (outbox != null) {
+            items.add(MessagingItems.transactionItem(MessagingItems.outboxPut(
+                    outboxTable, outbox, outbox.getCreatedAt().getEpochSecond())));
+        }
+
         try {
             client.transactWriteItems(TransactWriteItemsRequest.builder()
-                    .transactItems(
-                            TransactWriteItem.builder().update(reserveDriver).build(),
-                            TransactWriteItem.builder().put(createAssignment).build())
+                    .transactItems(items)
                     .build());
             driver.applyRevision(expectedRevision + 1);
             return ReservationOutcome.RESERVED;
         } catch (TransactionCanceledException cancelled) {
             return classify(cancelled);
         }
+    }
+
+    @Override
+    public boolean recordUnavailable(String inboxEventId, String eventType, OutboxMessage outbox) {
+        try {
+            client.transactWriteItems(TransactWriteItemsRequest.builder()
+                    .transactItems(
+                            MessagingItems.transactionItem(MessagingItems.inboxPut(
+                                    inboxTable, inboxEventId, eventType,
+                                    outbox.getCreatedAt().toString())),
+                            MessagingItems.transactionItem(MessagingItems.outboxPut(
+                                    outboxTable, outbox, outbox.getCreatedAt().getEpochSecond())))
+                    .build());
+            return true;
+        } catch (TransactionCanceledException cancelled) {
+            String inboxCode = codeAt(cancelled.cancellationReasons(), 0);
+            if (CONDITIONAL_CHECK_FAILED.equals(inboxCode)) {
+                return false;
+            }
+            throw cancelled;
+        }
+    }
+
+    @Override
+    public boolean recordInbox(String eventId, String eventType) {
+        try {
+            client.putItem(PutItemRequest.builder()
+                    .tableName(inboxTable)
+                    .item(MessagingItems.inboxPut(inboxTable, eventId, eventType,
+                            java.time.Instant.now().toString()).item())
+                    .conditionExpression("attribute_not_exists(eventId)")
+                    .build());
+            return true;
+        } catch (ConditionalCheckFailedException alreadyRecorded) {
+            return false;
+        }
+    }
+
+    @Override
+    public boolean inboxContains(String eventId) {
+        GetItemResponse response = client.getItem(GetItemRequest.builder()
+                .tableName(inboxTable)
+                .key(Collections.singletonMap("eventId", MessagingItems.string(eventId)))
+                .consistentRead(true)
+                .build());
+        return response.hasItem() && !response.item().isEmpty();
     }
 
     /**
@@ -127,6 +204,21 @@ public class DynamoDbAssignmentRepository implements AssignmentRepository {
 
         String driverCode = codeAt(reasons, 0);
         String assignmentCode = codeAt(reasons, 1);
+        String inboxCode = codeAt(reasons, 2);
+        String outboxCode = codeAt(reasons, 3);
+
+        // The inbox condition is checked first: a duplicate event must be
+        // acknowledged even if the assignment it would create already exists.
+        if (CONDITIONAL_CHECK_FAILED.equals(inboxCode)) {
+            return ReservationOutcome.DUPLICATE_EVENT;
+        }
+        // A conflicting outbox item means the event was already recorded but the
+        // assignment was not — an internal inconsistency. Never treat it as
+        // "driver taken" and walk on: fail loudly so the message is retried.
+        if (CONDITIONAL_CHECK_FAILED.equals(outboxCode)) {
+            throw new IllegalStateException(
+                    "Outbox event already exists for an assignment that is not committed");
+        }
 
         // If the trip row already exists, that is the more useful answer: the
         // caller can replay the winning assignment instead of hunting drivers.
@@ -150,14 +242,29 @@ public class DynamoDbAssignmentRepository implements AssignmentRepository {
                                              Driver expectedDriver,
                                              Assignment updated,
                                              Driver updatedDriver) {
+        return applyTransition(expected, expectedDriver, updated, updatedDriver, null);
+    }
+
+    @Override
+    public TransitionOutcome applyTransition(Assignment expected,
+                                             Driver expectedDriver,
+                                             Assignment updated,
+                                             Driver updatedDriver,
+                                             OutboxMessage event) {
         Update driverUpdate = driverUpdate(expectedDriver, updatedDriver);
         Update assignmentUpdate = assignmentUpdate(expected, updated);
 
+        List<TransactWriteItem> items = new ArrayList<>();
+        items.add(TransactWriteItem.builder().update(driverUpdate).build());
+        items.add(TransactWriteItem.builder().update(assignmentUpdate).build());
+        if (event != null) {
+            items.add(MessagingItems.transactionItem(MessagingItems.outboxPut(
+                    outboxTable, event, event.getCreatedAt().getEpochSecond())));
+        }
+
         try {
             client.transactWriteItems(TransactWriteItemsRequest.builder()
-                    .transactItems(
-                            TransactWriteItem.builder().update(driverUpdate).build(),
-                            TransactWriteItem.builder().update(assignmentUpdate).build())
+                    .transactItems(items)
                     .build());
             updatedDriver.applyRevision(expectedDriver.getRevision() + 1);
             return TransitionOutcome.APPLIED;
@@ -282,5 +389,158 @@ public class DynamoDbAssignmentRepository implements AssignmentRepository {
 
     private static AttributeValue number(long value) {
         return AttributeValue.builder().n(Long.toString(value)).build();
+    }
+
+    // ------------------------------------------------------------ cancellation
+
+    @Override
+    public boolean isCancelled(UUID tripId) {
+        GetItemResponse response = client.getItem(GetItemRequest.builder()
+                .tableName(cancellationsTable)
+                .key(Collections.singletonMap(TRIP_ID, string(tripId.toString())))
+                .consistentRead(true)
+                .build());
+        return response.hasItem() && !response.item().isEmpty();
+    }
+
+    @Override
+    public TransitionOutcome cancelReservation(Assignment expected,
+                                               Driver expectedDriver,
+                                               Assignment updated,
+                                               Driver updatedDriver,
+                                               String inboxEventId,
+                                               String eventType) {
+        List<TransactWriteItem> items = new ArrayList<>();
+        items.add(TransactWriteItem.builder().update(driverUpdate(expectedDriver, updatedDriver)).build());
+        items.add(TransactWriteItem.builder().update(assignmentUpdate(expected, updated)).build());
+        items.add(MessagingItems.transactionItem(MessagingItems.inboxPut(
+                inboxTable, inboxEventId, eventType, Instant.now().toString())));
+
+        try {
+            client.transactWriteItems(TransactWriteItemsRequest.builder()
+                    .transactItems(items)
+                    .build());
+            // The revision is what makes a concurrent location update and this
+            // release mutually exclusive; the caller must see the new value.
+            updatedDriver.applyRevision(expectedDriver.getRevision() + 1);
+            return TransitionOutcome.APPLIED;
+        } catch (TransactionCanceledException cancelled) {
+            return classifyTransition(cancelled);
+        }
+    }
+
+    @Override
+    public CancellationOutcome recordCancellation(UUID tripId,
+                                                  String inboxEventId,
+                                                  String eventType,
+                                                  String reason,
+                                                  Instant now) {
+        return transactCancellation(tripId, inboxEventId, eventType, reason,
+                "CANCELLED_BEFORE_ASSIGNMENT", now);
+    }
+
+    @Override
+    public CancellationOutcome recordCancellationConflict(UUID tripId,
+                                                          String inboxEventId,
+                                                          String eventType,
+                                                          String reason,
+                                                          String assignmentStatus,
+                                                          Instant now) {
+        String outcome = assignmentStatus == null ? "CONFLICT" : "CONFLICT_" + assignmentStatus;
+        CancellationOutcome result = transactCancellation(tripId, inboxEventId, eventType, reason,
+                outcome, now);
+        if (outcome.startsWith("CONFLICT")) {
+            // The driver is occupied or the ride is over: nothing was released, so the
+            // fact is recorded where an operator can find it instead of only in a log.
+            recordIncident(tripId, inboxEventId, outcome, reason, assignmentStatus, now);
+        }
+        return result;
+    }
+
+    /**
+     * Incidents are written after the cancellation transaction on purpose: the
+     * inbox row already guarantees the event is processed exactly once, and a
+     * missing incident row is a missing view, never a missing outcome.
+     */
+    private void recordIncident(UUID tripId, String eventId, String outcome, String reason,
+                                String assignmentStatus, Instant now) {
+        Map<String, AttributeValue> item = new java.util.HashMap<>();
+        item.put(TRIP_ID, string(tripId.toString()));
+        item.put("eventId", string(eventId));
+        item.put("outcome", string(outcome));
+        item.put("assignmentStatus", string(assignmentStatus == null ? "UNKNOWN" : assignmentStatus));
+        if (reason != null) {
+            item.put("reason", string(reason));
+        }
+        item.put("resolved", AttributeValue.builder().bool(false).build());
+        item.put("createdAt", string(now.toString()));
+        client.putItem(PutItemRequest.builder().tableName(incidentsTable).item(item).build());
+    }
+
+    @Override
+    public java.util.List<java.util.Map<String, Object>> listIncidents(int limit) {
+        ScanResponse response = client.scan(ScanRequest.builder()
+                .tableName(incidentsTable)
+                .limit(Math.max(1, limit))
+                .build());
+        java.util.List<java.util.Map<String, Object>> out = new java.util.ArrayList<>();
+        for (Map<String, AttributeValue> item : response.items()) {
+            java.util.Map<String, Object> row = new java.util.LinkedHashMap<>();
+            row.put("tripId", item.containsKey(TRIP_ID) ? item.get(TRIP_ID).s() : null);
+            row.put("eventId", item.containsKey("eventId") ? item.get("eventId").s() : null);
+            row.put("outcome", item.containsKey("outcome") ? item.get("outcome").s() : null);
+            row.put("assignmentStatus", item.containsKey("assignmentStatus")
+                    ? item.get("assignmentStatus").s() : null);
+            row.put("reason", item.containsKey("reason") ? item.get("reason").s() : null);
+            row.put("createdAt", item.containsKey("createdAt") ? item.get("createdAt").s() : null);
+            out.add(row);
+        }
+        return out;
+    }
+
+    /**
+     * Tombstone and inbox in one transaction.
+     *
+     * <p>Both puts are conditional. A duplicate delivery fails the inbox
+     * condition, which cancels the whole transaction — so the second copy can
+     * never rewrite the recorded outcome, and the caller answers "already
+     * recorded" instead of pretending the work happened twice.</p>
+     */
+    private CancellationOutcome transactCancellation(UUID tripId,
+                                                     String inboxEventId,
+                                                     String eventType,
+                                                     String reason,
+                                                     String outcome,
+                                                     Instant now) {
+        Map<String, AttributeValue> tombstone = new HashMap<>();
+        tombstone.put(TRIP_ID, string(tripId.toString()));
+        tombstone.put("outcome", string(outcome));
+        tombstone.put("eventId", string(inboxEventId));
+        tombstone.put("reason", string(reason == null ? "" : reason));
+        tombstone.put("recordedAt", string(now.toString()));
+
+        Put putTombstone = Put.builder()
+                .tableName(cancellationsTable)
+                .item(tombstone)
+                .conditionExpression("attribute_not_exists(" + TRIP_ID + ")")
+                .build();
+
+        List<TransactWriteItem> items = new ArrayList<>();
+        items.add(TransactWriteItem.builder().put(putTombstone).build());
+        items.add(MessagingItems.transactionItem(MessagingItems.inboxPut(
+                inboxTable, inboxEventId, eventType, now.toString())));
+
+        try {
+            client.transactWriteItems(TransactWriteItemsRequest.builder()
+                    .transactItems(items)
+                    .build());
+            return "CANCELLED_BEFORE_ASSIGNMENT".equals(outcome)
+                    ? CancellationOutcome.CANCELLED_BEFORE_ASSIGNMENT
+                    : CancellationOutcome.CONFLICT_IN_PROGRESS;
+        } catch (TransactionCanceledException cancelled) {
+            // Either the tombstone or the inbox row already exists: this is a
+            // duplicate delivery of a cancellation that was already recorded.
+            return CancellationOutcome.ALREADY_RECORDED;
+        }
     }
 }

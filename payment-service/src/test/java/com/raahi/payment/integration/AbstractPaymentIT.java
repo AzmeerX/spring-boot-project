@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.TestPropertySource;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
@@ -21,7 +22,16 @@ import java.util.UUID;
  * ledger immutability trigger forbids deletes by design. Seeded accounts are
  * kept with RESTART IDENTITY not needed (UUID keys).</p>
  */
-@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+// The /ops surface is authenticated and the filter fails closed, so every suite
+// that boots the application needs a secret — provided once here for all of them.
+@TestPropertySource(properties = {
+        "raahi.internal-auth.secret=payment-integration-test-signing-secret-01",
+        "raahi.ops.reconcile-initial-delay-ms=3600000"})
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
+        // Payment suites that are not about messaging: keep the consumer quiet so a
+        // cached context cannot consume the queue a capture test is about to assert.
+        "raahi.messaging.consumer-delay-ms=3600000",
+        "raahi.messaging.consumer-initial-delay-ms=3600000"})
 abstract class AbstractPaymentIT {
 
     @Autowired
@@ -33,7 +43,8 @@ abstract class AbstractPaymentIT {
     @BeforeEach
     void cleanDatabase() {
         jdbc.execute("TRUNCATE TABLE ledger_entries, ledger_journals, refunds, "
-                + "payment_operations, payments CASCADE");
+                + "payment_operations, payment_event_inbox, payment_trip_cancellations, "
+                + "payments CASCADE");
     }
 
     protected ResponseEntity<JsonNode> post(String path, String idempotencyKey, String body) {

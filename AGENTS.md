@@ -15,7 +15,12 @@ engineering role. It is being built **incrementally, one service per milestone**
 | M1 | Trip Service + local infrastructure | implemented |
 | M2 | Dispatch Service | implemented and hardened |
 | M3 | Payment Service | implemented |
-| M4 | Hardening (auth, idempotency, observability) | not started |
+| M4.1 | Reliable Trip ↔ Dispatch messaging (outbox/inbox, HMAC) | implemented |
+| M4.2 | Automated payment capture on trip completion | implemented |
+| M4.3 | Cancellation and distributed failure recovery | implemented |
+| M4.4A | Internal request authentication | implemented |
+| M4.4B | Operator tooling, reconciliation, DLQ replay | implemented |
+| M4.4C | Observability (metrics, structured logs) | not started |
 
 `docs/ROADMAP.md` holds the detail. **Do not build ahead of the current
 milestone** — the value of this repository is that each layer is finished,
@@ -81,6 +86,19 @@ docker compose --profile test run --rm dispatch-tests
 
 # Payment unit + integration tests
 docker compose --profile test run --rm payment-tests
+
+# Cancellation paths only (fast loop while working on M4.3)
+docker compose --profile test run --rm -T dispatch-tests \
+  mvn -B -o test-compile failsafe:integration-test failsafe:verify \
+  -Dit.test='DispatchCancellationIT'
+docker compose --profile test run --rm -T payment-tests \
+  mvn -B -o test-compile failsafe:integration-test failsafe:verify \
+  -Dit.test='PaymentCancellationIT'
+
+# Both M4.3 end-to-end scenarios over real HTTP (needs the running stack)
+docker compose --profile e2e run --rm -T m4-e2e-tests \
+  mvn -B -o test-compile failsafe:integration-test failsafe:verify \
+  -Dit.test='M4_3EndToEndIT'
 
 # API smoke test against the running stack (Trip + Dispatch; SKIP_DISPATCH=1
 # checks only the Trip Service)
@@ -232,6 +250,26 @@ Concrete expectations when adding an endpoint:
 * **`@Version` and `save()`.** `TripService.cancelTrip` returns
   `repository.save(trip)` on purpose: it makes the persisted instance explicit
   and keeps the version accurate in the response.
+* **Java 8 `Duration`.** `Duration.toSeconds()` is Java 9+; on Java 8 use
+  `getSeconds()`. The service Dockerfiles compile tests even with `-DskipTests`,
+  so this fails the image build, not just a test run.
+* **A 404 body has a `status` field too.** The `ApiError` shape puts the HTTP
+  status in `status`, so `body.path("status").asText()` on a 404 reads `"404"`.
+  Branch on `ResponseEntity.getStatusCodeValue()`, not on the body, when absence
+  is one of the outcomes you are testing.
+* **E2E needs a clean dispatch state.** The dispatcher picks the nearest free
+  driver, so a driver left `AVAILABLE` by an earlier run can win the assignment
+  and break an assertion of the form "my driver was chosen". Read
+  `assignedDriverId` from the trip instead, or reset DynamoDB before the run.
+* **Internal calls must be signed.** `/internal/**` and `/ops/**` reject an
+  unsigned request with 401. New tests use `AbstractDispatchIT`'s `post/get/put`
+  helpers (they sign) or `InternalSigningInterceptor`; shell callers use
+  `prepare_signature` in `scripts/smoke-test.sh`. The canonical string is
+  `METHOD \n path?query \n timestamp \n nonce \n sha256hex(body)` — signing the
+  body before serialising it, or a path without the query, produces 401.
+* **`setInterceptors`, not `getInterceptors().add(...)`.** RestTemplate only
+  rebuilds its request factory inside the setter, so mutating the returned list
+  silently sends unsigned requests.
 * **Port 5432 may already be taken** by a local PostgreSQL. Change
   `POSTGRES_PORT` in `.env` if `docker compose up` reports a bind error.
 * **DynamoDB Local runs as root** in Compose because named volumes are created

@@ -15,6 +15,37 @@
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
+# --- internal request signing -------------------------------------------------
+# Mirrors the services' InternalRequestSigner exactly:
+#   METHOD \n path?query \n timestamp \n nonce \n sha256hex(body)
+# The secret is only ever passed to openssl via -hmac and never printed.
+INTERNAL_SECRET="${RAAHI_INTERNAL_AUTH_SECRET:-raahi-local-internal-signing-secret-dev}"
+SIGN_HEADERS=()
+
+sha256_hex() {
+  printf '%s' "$1" | openssl dgst -sha256 -hex | sed 's/^.*= //'
+}
+
+# prepare_signature METHOD URL [BODY]  -> fills SIGN_HEADERS
+prepare_signature() {
+  local method="$1" url="$2" body="${3:-}"
+  local without_scheme path_query ts nonce canonical signature
+
+  without_scheme="${url#*://}"
+  path_query="/${without_scheme#*/}"
+  [ "$path_query" = "/$without_scheme" ] && path_query="/"
+
+  ts="$(date +%s)"
+  nonce="$(openssl rand -hex 16)"
+  canonical="$(printf '%s\n%s\n%s\n%s\n%s' \
+    "$method" "$path_query" "$ts" "$nonce" "$(sha256_hex "$body")")"
+  signature="$(printf '%s' "$canonical" \
+    | openssl dgst -sha256 -hmac "$INTERNAL_SECRET" -hex | sed 's/^.*= //')"
+
+  SIGN_HEADERS=(-H "X-Raahi-Timestamp: ${ts}" -H "X-Raahi-Nonce: ${nonce}" \
+    -H "X-Raahi-Signature: ${signature}")
+}
+
 BASE_URL="${BASE_URL:-http://localhost:8080}"
 DISPATCH_URL="${DISPATCH_URL:-http://localhost:8081}"
 RIDER_ID="${RIDER_ID:-3f0c8f4e-24b0-4a4e-9f2a-4b1c9d7e5a11}"
@@ -166,8 +197,9 @@ else
         "pickupLongitude": '"${SMOKE_LON}"',
         "radiusKm": 2
       }'
+  prepare_signature POST "${DISPATCH_URL}/internal/v1/dispatch/assignments" "$assignment_body"
   assigned="$(curl -sS -D "$headers" -X POST "${DISPATCH_URL}/internal/v1/dispatch/assignments" \
-    -H 'Content-Type: application/json' -d "$assignment_body")"
+    "${SIGN_HEADERS[@]}" -H 'Content-Type: application/json' -d "$assignment_body")"
   show "POST ${DISPATCH_URL}/internal/v1/dispatch/assignments" "$assigned"
   grep -qi '^HTTP/.* 201' "$headers" && pass "201 Created" || fail "expected 201"
   echo "$assigned" | grep -q "\"driverId\":\"${D_DRIVER_ID}\"" \
@@ -178,8 +210,9 @@ else
   # -------------------------------------------------------------------------
   echo
   echo "12) The same request again is replayed, not duplicated (200 + header)"
+  prepare_signature POST "${DISPATCH_URL}/internal/v1/dispatch/assignments" "$assignment_body"
   replayed="$(curl -sS -D "$headers" -X POST "${DISPATCH_URL}/internal/v1/dispatch/assignments" \
-    -H 'Content-Type: application/json' -d "$assignment_body")"
+    "${SIGN_HEADERS[@]}" -H 'Content-Type: application/json' -d "$assignment_body")"
   show "POST .../assignments (identical request)" "$replayed"
   grep -qi '^HTTP/.* 200' "$headers" && pass "200 OK" || fail "expected 200"
   grep -qi '^x-assignment-replayed: true' "$headers" \
@@ -192,11 +225,15 @@ else
   echo "13) A different pickup for the same trip must conflict (409)"
   other_lat="$(awk -v lat="${SMOKE_LAT}" 'BEGIN { printf "%.6f", lat + 0.05 }')"
   conflict_body="$(mktemp)"
+  conflict_payload='{"tripId": "'"${TRIP_ID}"'", "pickupLatitude": '"${other_lat}"',
+         "pickupLongitude": '"${SMOKE_LON}"', "radiusKm": 2}'
+  # The signature covers this exact body, so it is built once and reused.
+  prepare_signature POST "${DISPATCH_URL}/internal/v1/dispatch/assignments" "$conflict_payload"
   conflict_code="$(curl -sS -o "$conflict_body" -w '%{http_code}' \
     -X POST "${DISPATCH_URL}/internal/v1/dispatch/assignments" \
+    "${SIGN_HEADERS[@]}" \
     -H 'Content-Type: application/json' \
-    -d '{"tripId": "'"${TRIP_ID}"'", "pickupLatitude": '"${other_lat}"',
-         "pickupLongitude": '"${SMOKE_LON}"', "radiusKm": 2}')"
+    -d "$conflict_payload")"
   show "POST .../assignments (different pickup)" "$(cat "$conflict_body")"
   [ "$conflict_code" = "409" ] && pass "409 Conflict as expected" || fail "expected 409, got ${conflict_code}"
   grep -q '"code":"ASSIGNMENT_CONFLICT"' "$conflict_body" \
@@ -217,7 +254,9 @@ else
   # -------------------------------------------------------------------------
   echo
   echo "15) Retrieve the assignment"
-  assignment="$(curl -fsS "${DISPATCH_URL}/internal/v1/dispatch/assignments/${TRIP_ID}")"
+  prepare_signature GET "${DISPATCH_URL}/internal/v1/dispatch/assignments/${TRIP_ID}" ""
+  assignment="$(curl -fsS "${SIGN_HEADERS[@]}" \
+    "${DISPATCH_URL}/internal/v1/dispatch/assignments/${TRIP_ID}")"
   show "GET .../assignments/${TRIP_ID}" "$assignment"
   echo "$assignment" | grep -q '"status":"ASSIGNED"' \
     && pass "assignment is ASSIGNED" || fail "unexpected assignment status"
@@ -225,7 +264,8 @@ else
   # -------------------------------------------------------------------------
   echo
   echo "16) Cancel the assignment; the driver becomes dispatchable again"
-  cancelled_assignment="$(curl -fsS -X POST \
+  prepare_signature POST "${DISPATCH_URL}/internal/v1/dispatch/assignments/${TRIP_ID}/cancel" ""
+  cancelled_assignment="$(curl -fsS -X POST "${SIGN_HEADERS[@]}" \
     "${DISPATCH_URL}/internal/v1/dispatch/assignments/${TRIP_ID}/cancel")"
   show "POST .../assignments/${TRIP_ID}/cancel" "$cancelled_assignment"
   echo "$cancelled_assignment" | grep -q '"status":"CANCELLED"' \

@@ -35,6 +35,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.BDDMockito.given;
@@ -64,16 +65,39 @@ class DispatchServiceTest {
     @Mock
     private NearbyDriverService nearby;
 
+    @Mock
+    private com.raahi.dispatch.messaging.EventCodec eventCodec;
+
+    @Mock
+    private com.raahi.dispatch.metrics.DispatchMetrics metrics;
+
     private DispatchService dispatchService;
     private String fingerprint;
 
     @BeforeEach
     void setUp() {
-        dispatchService = new DispatchService(assignments, drivers, nearby, Clock.fixed(NOW, ZoneOffset.UTC));
+        dispatchService = new DispatchService(assignments, drivers, nearby, eventCodec,
+                new com.fasterxml.jackson.databind.ObjectMapper(), Clock.fixed(NOW, ZoneOffset.UTC),
+                metrics);
         fingerprint = RequestFingerprint.of(TRIP_ID, PICKUP, RADIUS);
         // Not every test reaches the radius validation (the lifecycle ones do not),
         // so this stub is lenient and returns whatever radius the caller asked for.
         lenient().when(nearby.resolveRadius(any())).thenAnswer(invocation -> invocation.getArgument(0));
+        // The lifecycle transitions build and sign an outbox event; the codec is a
+        // mock here, so give it a usable envelope instead of returning null.
+        lenient().when(eventCodec.event(any(), any(), anyInt(), any(), any(), any(), any()))
+                .thenAnswer(invocation -> {
+                    com.raahi.dispatch.messaging.EventEnvelope envelope =
+                            new com.raahi.dispatch.messaging.EventEnvelope();
+                    envelope.setEventId(java.util.UUID.randomUUID().toString());
+                    envelope.setEventType(invocation.getArgument(0));
+                    envelope.setAggregateId(invocation.getArgument(1).toString());
+                    envelope.setSchemaVersion(1);
+                    envelope.setAggregateType("Trip");
+                    envelope.setOccurredAt(NOW);
+                    return envelope;
+                });
+        lenient().when(eventCodec.encode(any())).thenReturn("{}");
     }
 
     private Driver availableDriver(UUID driverId) {
@@ -236,7 +260,7 @@ class DispatchServiceTest {
         Driver reserved = availableDriver(NEAR_DRIVER);
         reserved.reserve(TRIP_ID, NOW);
         given(drivers.findById(NEAR_DRIVER)).willReturn(Optional.of(reserved));
-        given(assignments.applyTransition(any(), any(), any(), any())).willReturn(TransitionOutcome.APPLIED);
+        given(assignments.applyTransition(any(), any(), any(), any(), any())).willReturn(TransitionOutcome.APPLIED);
 
         DispatchResult result = dispatchService.accept(TRIP_ID);
 
@@ -257,7 +281,7 @@ class DispatchServiceTest {
         DispatchResult result = dispatchService.accept(TRIP_ID);
 
         assertThat(result.getAssignment().getStatus()).isEqualTo(AssignmentStatus.ACCEPTED);
-        verify(assignments, never()).applyTransition(any(), any(), any(), any());
+        verify(assignments, never()).applyTransition(any(), any(), any(), any(), any());
     }
 
     @Test
@@ -279,7 +303,7 @@ class DispatchServiceTest {
         Driver reserved = availableDriver(NEAR_DRIVER);
         reserved.reserve(TRIP_ID, NOW);
         given(drivers.findById(NEAR_DRIVER)).willReturn(Optional.of(reserved));
-        given(assignments.applyTransition(any(), any(), any(), any())).willReturn(TransitionOutcome.APPLIED);
+        given(assignments.applyTransition(any(), any(), any(), any(), any())).willReturn(TransitionOutcome.APPLIED);
 
         DispatchResult result = dispatchService.cancel(TRIP_ID);
 
@@ -308,7 +332,7 @@ class DispatchServiceTest {
         onTrip.reserve(TRIP_ID, NOW);
         onTrip.acceptTrip(NOW);
         given(drivers.findById(NEAR_DRIVER)).willReturn(Optional.of(onTrip));
-        given(assignments.applyTransition(any(), any(), any(), any())).willReturn(TransitionOutcome.APPLIED);
+        given(assignments.applyTransition(any(), any(), any(), any(), any())).willReturn(TransitionOutcome.APPLIED);
 
         DispatchResult result = dispatchService.complete(TRIP_ID);
 
@@ -335,7 +359,7 @@ class DispatchServiceTest {
         Driver reserved = availableDriver(NEAR_DRIVER);
         reserved.reserve(TRIP_ID, NOW);
         given(drivers.findById(NEAR_DRIVER)).willReturn(Optional.of(reserved));
-        given(assignments.applyTransition(any(), any(), any(), any()))
+        given(assignments.applyTransition(any(), any(), any(), any(), any()))
                 .willReturn(TransitionOutcome.ASSIGNMENT_CONFLICT);
 
         assertThatThrownBy(() -> dispatchService.accept(TRIP_ID))
@@ -351,14 +375,14 @@ class DispatchServiceTest {
         given(assignments.findByTripId(TRIP_ID))
                 .willReturn(Optional.of(assignment(NEAR_DRIVER, AssignmentStatus.ASSIGNED)));
         given(drivers.findById(NEAR_DRIVER)).willReturn(Optional.of(reserved));
-        given(assignments.applyTransition(any(), any(), any(), any()))
+        given(assignments.applyTransition(any(), any(), any(), any(), any()))
                 .willReturn(TransitionOutcome.DRIVER_CONFLICT, TransitionOutcome.APPLIED);
 
         DispatchResult result = dispatchService.accept(TRIP_ID);
 
         assertThat(result.getAssignment().getStatus()).isEqualTo(AssignmentStatus.ACCEPTED);
         assertThat(result.getDriver().getStatus()).isEqualTo(DriverStatus.ON_TRIP);
-        verify(assignments, times(2)).applyTransition(any(), any(), any(), any());
+        verify(assignments, times(2)).applyTransition(any(), any(), any(), any(), any());
     }
 
     @Test
@@ -369,12 +393,12 @@ class DispatchServiceTest {
         given(assignments.findByTripId(TRIP_ID))
                 .willReturn(Optional.of(assignment(NEAR_DRIVER, AssignmentStatus.ASSIGNED)));
         given(drivers.findById(NEAR_DRIVER)).willReturn(Optional.of(reserved));
-        given(assignments.applyTransition(any(), any(), any(), any()))
+        given(assignments.applyTransition(any(), any(), any(), any(), any()))
                 .willReturn(TransitionOutcome.DRIVER_CONFLICT);
 
         assertThatThrownBy(() -> dispatchService.accept(TRIP_ID))
                 .isInstanceOf(ConcurrentUpdateException.class);
-        verify(assignments, times(3)).applyTransition(any(), any(), any(), any());
+        verify(assignments, times(3)).applyTransition(any(), any(), any(), any(), any());
     }
 
     @Test
